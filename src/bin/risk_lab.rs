@@ -66,13 +66,13 @@ fn run(raw: &str) -> Result<Results> {
             let previous = if c.changed { Some(if c.network.country.as_deref()==Some("DE") { "FR" } else { "DE" }) } else { None };
             let explanation = llm_platform::access::explain(&p,&c.network,c.report.as_ref(),previous,c.approved,false,true);
             let revoked = llm_platform::access::explain(&p,&c.network,c.report.as_ref(),previous,c.approved,true,true);
-            let max_floor = explanation["factors"].as_array().and_then(|rows|rows.iter().filter_map(|row|row["score_floor"].as_u64()).max());
+            let sum_points = explanation["factors"].as_array().map(|rows|rows.iter().filter_map(|row|row["score_floor"].as_u64()).sum::<u64>().min(100));
             let report_matches = explanation["calculated_decision"] == e.decision.as_str()
                 && explanation["effective_regional_decision"] == e.effective.as_str()
                 && explanation["access_status"] == e.effective.as_str()
                 && explanation["risk_score"].as_u64()==Some(u64::from(e.score))
                 && explanation["reasons"]==serde_json::json!(&e.reasons)
-                && max_floor==Some(u64::from(e.score))
+                && sum_points==Some(u64::from(e.score))
                 && revoked["access_status"]=="device_revoked";
             let passed = e.effective == expected && invariant && report_matches;
             if !passed { s.mismatches += 1; }

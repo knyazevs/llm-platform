@@ -241,8 +241,8 @@ pub fn show_access(v: &Value, mut lang: Lang) -> Result<()> {
 
             if tab_idx == 0 {
                 let (h_factor, h_val, h_floor, h_what, title_table, title_detail) = match lang {
-                    Lang::Ru => ("Фактор", "Значение", "Порог", "Описание", " Факторы политики (Enter — подробно) ", " Краткая справка "),
-                    Lang::En => ("Factor", "Value", "Floor", "Summary", " Policy Factors (Enter — details) ", " Quick Summary "),
+                    Lang::Ru => ("Фактор", "Значение", "Баллы", "Описание", " Факторы политики (Enter — подробно) ", " Краткая справка "),
+                    Lang::En => ("Factor", "Value", "Points", "Summary", " Policy Factors (Enter — details) ", " Quick Summary "),
                 };
                 let header = Row::new([h_factor, h_val, h_floor, h_what])
                     .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
@@ -264,10 +264,11 @@ pub fn show_access(v: &Value, mut lang: Lang) -> Result<()> {
                     } else {
                         Style::default()
                     };
+                    let pts_text = if *floor > 0 { format!("+{floor}") } else { "0".into() };
                     Row::new(vec![
                         Cell::from(info.title),
                         Cell::from(display_val).style(val_style),
-                        Cell::from(floor.to_string()).style(floor_style),
+                        Cell::from(pts_text).style(floor_style),
                         Cell::from(info.what),
                     ])
                 });
@@ -293,9 +294,9 @@ pub fn show_access(v: &Value, mut lang: Lang) -> Result<()> {
                         let info = i18n::factor_info(lang, name);
                         let dval = i18n::tr_value(lang, val);
                         if lang == Lang::Ru {
-                            format!("{} [{}] = {} (порог: {})\n{}", info.title, name, dval, floor, info.impact)
+                            format!("{} [{}] = {} (баллы: +{})\n{}", info.title, name, dval, floor, info.impact)
                         } else {
-                            format!("{} [{}] = {} (floor: {})\n{}", info.title, name, dval, floor, info.impact)
+                            format!("{} [{}] = {} (points: +{})\n{}", info.title, name, dval, floor, info.impact)
                         }
                     })
                     .unwrap_or_else(|| i18n::tr_server_text(lang, &score_note_raw));
@@ -363,8 +364,8 @@ pub fn show_access(v: &Value, mut lang: Lang) -> Result<()> {
                                     Span::styled("Текущее значение: ", Style::default().add_modifier(Modifier::BOLD)),
                                     Span::raw(dval),
                                     Span::raw("   |   "),
-                                    Span::styled("Порог риска (score floor): ", Style::default().add_modifier(Modifier::BOLD)),
-                                    Span::styled(floor.to_string(), Style::default().fg(score_color(*floor)).add_modifier(Modifier::BOLD)),
+                                    Span::styled("Вклад в риск: ", Style::default().add_modifier(Modifier::BOLD)),
+                                    Span::styled(format!("+{floor} баллов"), Style::default().fg(score_color(*floor)).add_modifier(Modifier::BOLD)),
                                 ]),
                                 Line::from(""),
                                 Line::from(Span::styled("Что это значит:", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),

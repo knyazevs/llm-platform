@@ -5,11 +5,18 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr, path::Path, str::FromStr};
 
 pub const SCORE_RESTRICTED:u8=100;
+pub const SCORE_COUNTRY_BLOCKED:u8=50;
+pub const SCORE_RULE_MATCH:u8=50;
 pub const SCORE_UNKNOWN:u8=40;
 pub const SCORE_CONFLICT:u8=50;
 pub const SCORE_ANONYMOUS:u8=40;
 pub const SCORE_HOSTING:u8=25;
 pub const SCORE_CHANGED:u8=25;
+pub const SCORE_CLIENT_TIMEZONE:u8=15;
+pub const SCORE_CLIENT_TZ_MISMATCH:u8=15;
+pub const SCORE_CLIENT_LOCALE:u8=10;
+pub const SCORE_CLIENT_VPN:u8=15;
+pub const SCORE_CLIENT_PROXY:u8=10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,23 +55,45 @@ pub struct Policy {
     pub verify_country_change: bool,
 }
 impl Policy {
+    pub fn is_restricted_country(&self, c: &str) -> bool {
+        self.blocked.contains(c) || (!self.allowed.is_empty() && !self.allowed.contains(c))
+    }
     pub fn evaluate(&self, net: &Network, report: Option<&ClientReport>) -> Evaluation {
         let mut reasons = Vec::new();
-        let mut score = 0;
+        let mut score: u8 = 0;
         let blocked = [&net.country, &net.alternate_country].into_iter().flatten().any(|x| self.blocked.contains(x));
         let not_allowed = !self.allowed.is_empty() && [&net.country, &net.alternate_country].into_iter().flatten().any(|x| !self.allowed.contains(x));
-        if blocked || not_allowed { score = SCORE_RESTRICTED; reasons.push("region_restricted".into()); }
-        if net.country.is_none() { score = score.max(SCORE_UNKNOWN); reasons.push("country_unknown".into()); }
-        if net.country_conflict { score = score.max(SCORE_CONFLICT); reasons.push("country_sources_disagree".into()); if let Some(other)=&net.alternate_country { reasons.push(format!("alternate_country:{other}")); } }
-        if net.anonymous { score = score.max(SCORE_ANONYMOUS); reasons.push("anonymous_network".into()); }
-        if net.hosting { score = score.max(SCORE_HOSTING); reasons.push("hosting_network".into()); }
-        if !net.reputation_known { reasons.push("reputation_unavailable".into()); }
-        // Client-side signals never independently change a regional access decision.
-        if report.is_some_and(|r| r.proxy_env_present) { reasons.push("client_proxy_env_advisory".into()); }
-        if report.is_some_and(|r| r.vpn_interface_hint == Some(true)) { reasons.push("client_vpn_interface_advisory".into()); }
-        if timezone_mismatch(net.country.as_deref(), report.and_then(|r| r.timezone.as_deref())) == Some(true) {
-            reasons.push("client_timezone_mismatch_advisory".into());
+        if blocked || not_allowed {
+            score = score.saturating_add(SCORE_COUNTRY_BLOCKED).saturating_add(SCORE_RULE_MATCH);
+            reasons.push("region_restricted".into());
         }
+        if net.country.is_none() { score = score.saturating_add(SCORE_UNKNOWN); reasons.push("country_unknown".into()); }
+        if net.country_conflict { score = score.saturating_add(SCORE_CONFLICT); reasons.push("country_sources_disagree".into()); if let Some(other)=&net.alternate_country { reasons.push(format!("alternate_country:{other}")); } }
+        if net.anonymous { score = score.saturating_add(SCORE_ANONYMOUS); reasons.push("anonymous_network".into()); }
+        if net.hosting { score = score.saturating_add(SCORE_HOSTING); reasons.push("hosting_network".into()); }
+        if !net.reputation_known { reasons.push("reputation_unavailable".into()); }
+        // Client-side signals contribute advisory risk points, never independently changing access decisions.
+        if let Some(r) = report {
+            if r.timezone.as_deref().and_then(timezone_country).is_some_and(|c| self.is_restricted_country(c)) {
+                score = score.saturating_add(SCORE_CLIENT_TIMEZONE);
+            }
+            if timezone_mismatch(net.country.as_deref(), r.timezone.as_deref()) == Some(true) {
+                score = score.saturating_add(SCORE_CLIENT_TZ_MISMATCH);
+                reasons.push("client_timezone_mismatch_advisory".into());
+            }
+            if r.locale.as_deref().and_then(locale_country).is_some_and(|c| self.is_restricted_country(c)) {
+                score = score.saturating_add(SCORE_CLIENT_LOCALE);
+            }
+            if r.proxy_env_present {
+                score = score.saturating_add(SCORE_CLIENT_PROXY);
+                reasons.push("client_proxy_env_advisory".into());
+            }
+            if r.vpn_interface_hint == Some(true) {
+                score = score.saturating_add(SCORE_CLIENT_VPN);
+                reasons.push("client_vpn_interface_advisory".into());
+            }
+        }
+        score = score.min(100);
         let decision = if blocked || not_allowed { Decision::Deny }
             else if net.country.is_none() || net.country_conflict || (self.verify_anonymous && net.anonymous)
                 || (self.mode == Mode::Strict && (!net.reputation_known || net.hosting || net.anonymous)) { Decision::Verify }
@@ -84,7 +113,7 @@ impl Policy {
     pub fn apply_review(&self, mut e: Evaluation, net: &Network, changed: bool, approved: bool) -> Evaluation {
         if changed {
             e.reasons.push("country_changed_since_session_advisory".into());
-            e.score = e.score.max(SCORE_CHANGED);
+            e.score = e.score.saturating_add(SCORE_CHANGED).min(100);
             if self.verify_country_change && e.decision == Decision::Allow { e.decision = Decision::Verify; }
         }
         if approved && e.decision == Decision::Verify && net.country.is_some() && net.asn.is_some() && !net.country_conflict
@@ -135,6 +164,19 @@ pub fn timezone_mismatch(country: Option<&str>, tz: Option<&str>) -> Option<bool
     let c = country?;
     let expected = tz.and_then(timezone_country)?;
     Some(!c.eq_ignore_ascii_case(expected))
+}
+pub fn locale_country(locale: &str) -> Option<&'static str> {
+    let norm = locale.trim().replace('_', "-").to_ascii_lowercase();
+    if norm == "ru" || norm.starts_with("ru-") || norm.ends_with("-ru") { Some("RU") }
+    else if norm == "de" || norm.starts_with("de-") || norm.ends_with("-de") { Some("DE") }
+    else if norm == "fr" || norm.starts_with("fr-") || norm.ends_with("-fr") { Some("FR") }
+    else if norm == "uk" || norm.starts_with("uk-") || norm.ends_with("-ua") { Some("UA") }
+    else if norm == "be" || norm.starts_with("be-") || norm.ends_with("-by") { Some("BY") }
+    else if norm == "kk" || norm.starts_with("kk-") || norm.ends_with("-kz") { Some("KZ") }
+    else if norm == "tr" || norm.starts_with("tr-") || norm.ends_with("-tr") { Some("TR") }
+    else if norm.ends_with("-us") { Some("US") }
+    else if norm.ends_with("-gb") { Some("GB") }
+    else { None }
 }
 pub fn is_known_hosting_org(org: &str) -> bool {
     let lower = org.to_ascii_lowercase();

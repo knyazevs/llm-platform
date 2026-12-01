@@ -1,5 +1,5 @@
 //! User-visible current policy explanation. No new scores or blocking rules.
-use crate::{policy::{Decision, Mode, Network, Policy, SCORE_RESTRICTED, SCORE_UNKNOWN, SCORE_CONFLICT, SCORE_ANONYMOUS, SCORE_HOSTING, SCORE_CHANGED},protocol::{now,ClientReport}};
+use crate::{policy::{Decision, Mode, Network, Policy, SCORE_COUNTRY_BLOCKED, SCORE_RULE_MATCH, SCORE_UNKNOWN, SCORE_CONFLICT, SCORE_ANONYMOUS, SCORE_HOSTING, SCORE_CHANGED, SCORE_CLIENT_TIMEZONE, SCORE_CLIENT_TZ_MISMATCH, SCORE_CLIENT_LOCALE, SCORE_CLIENT_VPN, SCORE_CLIENT_PROXY, locale_country, timezone_country, timezone_mismatch},protocol::{now,ClientReport}};
 use serde_json::{json, Value};
 
 pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str>,approved:bool,revoked:bool,proof_required:bool)->Value {
@@ -39,16 +39,25 @@ pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str
         {"factor":"inference_request_proof_required","value":proof_required,"note":"Separate request authentication rule, not a region factor."}
     ]);
     // Expose the active score floors from the same constants used by Policy.
+    let tz_restricted = r.and_then(|x| x.timezone.as_deref()).and_then(timezone_country).is_some_and(|c| p.is_restricted_country(c));
+    let tz_mismatch = timezone_mismatch(n.country.as_deref(), r.and_then(|x| x.timezone.as_deref())) == Some(true);
+    let loc_restricted = r.and_then(|x| x.locale.as_deref()).and_then(locale_country).is_some_and(|c| p.is_restricted_country(c));
     if let Some(rows)=factors.as_array_mut() {
         for row in rows {
             let floor=match row["factor"].as_str().unwrap_or("") {
+                "ip_country" if blocked || outside_allowlist=>SCORE_COUNTRY_BLOCKED,
                 "ip_country" if n.country.is_none()=>SCORE_UNKNOWN,
                 "country_conflict" if n.country_conflict=>SCORE_CONFLICT,
-                "blocked_country_match" if blocked=>SCORE_RESTRICTED,
-                "outside_allowlist" if outside_allowlist=>SCORE_RESTRICTED,
+                "blocked_country_match" if blocked=>SCORE_RULE_MATCH,
+                "outside_allowlist" if outside_allowlist=>SCORE_RULE_MATCH,
                 "anonymous_network" if n.anonymous=>SCORE_ANONYMOUS,
                 "hosting_network" if n.hosting=>SCORE_HOSTING,
                 "country_changed" if changed=>SCORE_CHANGED,
+                "client_timezone" if tz_restricted=>SCORE_CLIENT_TIMEZONE,
+                "client_timezone_mismatch" if tz_mismatch=>SCORE_CLIENT_TZ_MISMATCH,
+                "client_locale" if loc_restricted=>SCORE_CLIENT_LOCALE,
+                "client_vpn_interface_hint" if r.is_some_and(|x|x.vpn_interface_hint==Some(true))=>SCORE_CLIENT_VPN,
+                "client_proxy_env_present" if r.is_some_and(|x|x.proxy_env_present)=>SCORE_CLIENT_PROXY,
                 _=>0,
             };
             row["score_floor"]=json!(floor);
@@ -61,7 +70,7 @@ pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str
     if !n.reputation_known {actions.push("Network reputation data is unavailable. The administrator can check the configured database.");}
     if p.mode==Mode::Shadow {actions.push("Shadow mode only observes the regional policy; it does not enforce the calculated decision.");}
     json!({"schema_version":1,"checked_at":now(),"device_status":if revoked {"revoked"} else {"registered"},"policy_mode":p.mode,
-        "risk_score":e.score,"risk_score_note":"Heuristic regional signal score (0-100), not probability or an account-wide trust rating. Active score floors combine by maximum, not addition. Decisions follow rules, not score thresholds.",
+        "risk_score":e.score,"risk_score_note":"Additive regional & network risk score (0-100, capped at 100). Each active factor adds its points; policy decisions follow explicit rules, not score thresholds alone.",
         "risk_level":match e.decision {Decision::Allow=>"allowed_by_policy",Decision::Verify=>"review_required",Decision::Deny=>"restricted"},
         "calculated_decision":e.decision,"effective_regional_decision":e.effective,"access_status":if revoked {"device_revoked"} else {e.effective.as_str()},
         "reasons":e.reasons,"factors":factors,"next_steps":actions,

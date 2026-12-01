@@ -339,8 +339,8 @@ pub fn tr_server_text(lang: Lang, text: &str) -> String {
             "Опциональные поля CLI — текущие подсказки клиента; уже открытые сессии могут хранить более ранние флаги прокси.".into(),
         "The reputation database is aggregate: individual VPN/proxy/Tor subtypes are not distinguished by the policy." =>
             "База репутации агрегированная: политика не различает отдельные подтипы VPN/прокси/Tor.".into(),
-        "Heuristic regional signal score (0-100), not probability or an account-wide trust rating. Active score floors combine by maximum, not addition. Decisions follow rules, not score thresholds." =>
-            "Эвристическая оценка региональных сигналов (0–100), а не вероятность или рейтинг доверия. Пороги активных факторов объединяются по максимуму, а не складываются. Решения принимаются по правилам, а не по порогу баллов.".into(),
+        "Additive regional & network risk score (0-100, capped at 100). Each active factor adds its points; policy decisions follow explicit rules, not score thresholds alone." =>
+            "Суммарный индекс риска (0–100, максимум 100). Каждый активный фактор добавляет свои баллы (страна IP, правило блокировки, VPN/хостинг, часовой пояс, локаль); итоговое решение принимается по правилам политики.".into(),
         _ => text.to_string(),
     }
 }
