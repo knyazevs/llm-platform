@@ -1,0 +1,255 @@
+[
+  {
+    "id": "normal_de",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "allow"
+    }
+  },
+  {
+    "id": "restricted_ru",
+    "network": {
+      "country": "RU",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "deny",
+      "strict": "deny"
+    }
+  },
+  {
+    "id": "restricted_ru_review",
+    "network": {
+      "country": "RU",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "deny",
+      "strict": "deny"
+    },
+    "approved": true
+  },
+  {
+    "id": "unknown_country",
+    "network": {},
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    }
+  },
+  {
+    "id": "unknown_country_review",
+    "network": {
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    },
+    "approved": true
+  },
+  {
+    "id": "known_vpn",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true,
+      "anonymous": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    }
+  },
+  {
+    "id": "known_vpn_review",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true,
+      "anonymous": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "allow"
+    },
+    "approved": true
+  },
+  {
+    "id": "hosting",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true,
+      "hosting": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "verify"
+    }
+  },
+  {
+    "id": "missing_reputation",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": false
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "verify"
+    }
+  },
+  {
+    "id": "missing_rep_review",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": false,
+      "anonymous": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "verify"
+    },
+    "approved": true
+  },
+  {
+    "id": "changed_country",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    },
+    "changed": true
+  },
+  {
+    "id": "changed_country_review",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "allow"
+    },
+    "changed": true,
+    "approved": true
+  },
+  {
+    "id": "review_no_asn",
+    "network": {
+      "country": "DE",
+      "asn": null,
+      "reputation_known": true,
+      "anonymous": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    },
+    "approved": true
+  },
+  {
+    "id": "conflict_ru",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true,
+      "alternate_country": "RU",
+      "country_conflict": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "deny",
+      "strict": "deny"
+    },
+    "approved": true
+  },
+  {
+    "id": "conflict_other",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true,
+      "alternate_country": "FR",
+      "country_conflict": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "verify",
+      "strict": "verify"
+    },
+    "approved": true
+  },
+  {
+    "id": "client_locale_advisory",
+    "network": {
+      "country": "DE",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "allow",
+      "strict": "allow"
+    },
+    "report": {
+      "version": "0.3.0",
+      "os": "windows",
+      "arch": "x86_64",
+      "timezone": "Europe/Moscow",
+      "locale": "ru-RU",
+      "proxy_env_present": true,
+      "vpn_interface_hint": true
+    }
+  },
+  {
+    "id": "restricted_with_report",
+    "network": {
+      "country": "RU",
+      "asn": 123,
+      "reputation_known": true
+    },
+    "expected": {
+      "shadow": "allow",
+      "enforce": "deny",
+      "strict": "deny"
+    },
+    "report": {
+      "version": "0.3.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "timezone": "Europe/Berlin",
+      "locale": "de-DE",
+      "proxy_env_present": false,
+      "vpn_interface_hint": false
+    }
+  }
+]

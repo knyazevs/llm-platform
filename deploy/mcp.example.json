@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "echo": {
+      "command": "/absolute/path/to/python3",
+      "args": ["-u", "/absolute/path/to/llm-platform/tests/fixtures/mcp_echo.py"],
+      "pass_env": []
+    }
+  }
+}

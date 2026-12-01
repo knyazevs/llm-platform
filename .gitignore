@@ -1,0 +1,13 @@
+/target/
+/data/
+/geoip/
+.env
+.env.*
+!.env.example
+*.mmdb
+*.sqlite3*
+__pycache__/
+
+/dist/
+
+/verification.json

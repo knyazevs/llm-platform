@@ -1,0 +1,8 @@
+# Example only: use a named tunnel created under your own Cloudflare account.
+# Run cloudflared on the same trusted host as llm-gateway.
+tunnel: YOUR_TUNNEL_UUID
+credentials-file: /path/to/YOUR_TUNNEL_UUID.json
+ingress:
+  - hostname: llm.example.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404

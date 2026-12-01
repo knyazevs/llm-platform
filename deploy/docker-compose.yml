@@ -1,0 +1,13 @@
+services:
+  llm-gateway:
+    image: ghcr.io/knyazevs/llm-platform:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: llm-gateway
+    restart: unless-stopped
+    network_mode: host
+    working_dir: /app
+    volumes:
+      - /opt/llm-platform/.env:/app/.env:ro
+      - /opt/llm-platform/data:/app/data
