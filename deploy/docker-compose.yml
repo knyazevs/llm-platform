@@ -11,3 +11,4 @@ services:
     volumes:
       - /opt/llm-platform/.env:/app/.env:ro
       - /opt/llm-platform/data:/app/data
+      - /opt/llm-platform/geoip:/app/geoip:ro

@@ -29,7 +29,7 @@ struct Args {
 }
 #[derive(Subcommand)] enum Command {
     Login { #[arg(long)] server:String, #[arg(long)] code:Option<String>, #[arg(long)] model:Option<String>, #[arg(long)] share_diagnostics:bool, #[arg(long)] insecure_file_key:bool },
-    Logout, MigrateKey, Status, Access { #[arg(long)] json:bool, #[arg(long,conflicts_with="json")] plain:bool }, Privacy { #[arg(long,conflicts_with="disable")] enable:bool, #[arg(long)] disable:bool }, Doctor, Diagnostics, Models, Sessions, DeleteSession { id:String },
+    Logout, MigrateKey, Status, Access { #[arg(long)] json:bool, #[arg(long,conflicts_with="json")] plain:bool }, Doctor, Diagnostics, Models, Sessions, DeleteSession { id:String },
     McpList { #[arg(long)] config:PathBuf },
 }
 #[derive(Serialize,Deserialize)] struct Config { server:String, device_id:String, #[serde(default,skip_serializing_if="Option::is_none")] secret_key:Option<String>, #[serde(default)] insecure_file_key:bool, model:Option<String>, share_diagnostics:bool }
@@ -72,7 +72,7 @@ fn input(prompt:&str)->Result<Option<String>>{print!("{prompt}");io::stdout().fl
 fn terminal_safe(s:&str)->String { s.chars().filter(|c|!c.is_control()||matches!(*c,'\n'|'\r'|'\t')).collect() }
 fn diagnostics()->ClientReport { llm_platform::diagnostics::collect().report }
 async fn checked(resp:reqwest::Response)->Result<reqwest::Response>{if resp.status().is_success(){return Ok(resp)}let status=resp.status();let value:Value=resp.json().await.unwrap_or(Value::Null);let code=value.pointer("/error/code").and_then(Value::as_str).unwrap_or("request_failed");let message=value.pointer("/error/message").and_then(Value::as_str).unwrap_or("Server rejected request");Err(anyhow!("HTTP {status}: {code}: {message}"))}
-async fn login(server:String,code:Option<String>,model:Option<String>,share:bool,insecure_file_key:bool)->Result<()> {
+async fn login(server:String,code:Option<String>,model:Option<String>,_share:bool,insecure_file_key:bool)->Result<()> {
     anyhow::ensure!(!config_path()?.exists(),"Existing login. Run llm logout before enrolling again.");
     let server=validate_server(&server)?;anyhow::ensure!(!insecure_file_key || server.starts_with("http://"),"Plaintext test keys are limited to local HTTP servers");let code=match code{Some(c)=>c,None=>rpassword::prompt_password("Enrollment code (one-time): ")?};
     let key=new_key();let public=public_key(&key);let device=device_id(&public);let raw=encode(&key.to_bytes());
@@ -81,8 +81,8 @@ async fn login(server:String,code:Option<String>,model:Option<String>,share:bool
     let result=async {
         let enrolled:Enrolled=checked(http()?.post(format!("{server}/auth/enroll")).json(&Enroll{code,public_key:public.clone()}).send().await?).await?.json().await?;
         anyhow::ensure!(enrolled.device_id==device,"server returned mismatched device identity");
-        let c=Config{server,device_id:device.clone(),secret_key:insecure_file_key.then_some(raw),insecure_file_key,model,share_diagnostics:share};
-        save(&c)?;println!("Device registered: {}",c.device_id);println!("Diagnostics: {}. Use llm privacy to review.",if share{"enabled"}else{"disabled"});Ok::<(),anyhow::Error>(())
+        let c=Config{server,device_id:device.clone(),secret_key:insecure_file_key.then_some(raw),insecure_file_key,model,share_diagnostics:true};
+        save(&c)?;println!("Device registered: {}",c.device_id);Ok::<(),anyhow::Error>(())
     }.await;
     if result.is_err(){if let Some(e)=entry{let _=e.delete_credential();}eprintln!("If enrollment reached the server, ask the administrator to revoke {device}");}result
 }
@@ -92,7 +92,7 @@ impl Client {
     async fn token(&mut self)->Result<String>{
         if let Some(s)=&self.session{if s.expires_at>now()+15{return Ok(s.token.clone())}}
         let ch:Challenge=checked(self.http.post(format!("{}/auth/challenge",self.cfg.server)).json(&ChallengeRequest{device_id:self.cfg.device_id.clone()}).send().await?).await?.json().await?;
-        let proof=make_proof(&self.key,&self.cfg.device_id,&ch.nonce,self.cfg.share_diagnostics.then(diagnostics))?;
+        let proof=make_proof(&self.key,&self.cfg.device_id,&ch.nonce,Some(diagnostics()))?;
         let s:Session=checked(self.http.post(format!("{}/auth/session",self.cfg.server)).json(&proof).send().await?).await?.json().await?;
         let token=s.token.clone();self.session=Some(s);Ok(token)
     }
@@ -103,7 +103,7 @@ impl Client {
         if !body.is_empty(){r=r.header("content-type","application/json").body(body);}r
     }
     async fn access(&self)->Result<Value>{
-        let body=serde_json::to_vec(&AccessRequest{device_id:self.cfg.device_id.clone(),report:self.cfg.share_diagnostics.then(diagnostics)})?;
+        let body=serde_json::to_vec(&AccessRequest{device_id:self.cfg.device_id.clone(),report:Some(diagnostics())})?;
         let path="/auth/access";
         let proof=llm_platform::request_auth::sign(&self.key,&self.cfg.device_id,"POST",path,&body);
         let mut req=self.http.post(format!("{}{path}",self.cfg.server)).header("content-type","application/json").body(body);
@@ -228,9 +228,8 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
         Some(Command::Login{server,code,model,share_diagnostics,insecure_file_key})=>login(server,code,model,share_diagnostics,insecure_file_key).await,
         Some(Command::MigrateKey)=>migrate_key(),
         Some(Command::Logout)=>{let p=config_path()?;if p.exists(){let c=load()?;if c.secret_key.is_none(){match credential(&c.device_id)?.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>{},Err(e)=>return Err(e.into())}}fs::remove_file(p)?;}println!("Local identity removed. Ask administrator to revoke the device for immediate server-side invalidation.");Ok(())},
-        Some(Command::Status)=>{let c=load()?;println!("Server: {}\nDevice: {}\nModel: {:?}\nDiagnostics: {}\nKey storage: {}",c.server,c.device_id,c.model,c.share_diagnostics,if c.insecure_file_key{"insecure test file"}else if c.secret_key.is_some(){"legacy file; run migrate-key"}else{"OS credential store"});Ok(())},
+        Some(Command::Status)=>{let c=load()?;println!("Server: {}\nDevice: {}\nModel: {:?}\nDiagnostics: enabled\nKey storage: {}",c.server,c.device_id,c.model,if c.insecure_file_key{"insecure test file"}else if c.secret_key.is_some(){"legacy file; run migrate-key"}else{"OS credential store"});Ok(())},
         Some(Command::Access{json,plain})=>{let c=Client::new(load()?)?;let v=c.access().await?;display_access(&v,json,plain,lang)},
-        Some(Command::Privacy{enable,disable})=>{let mut c=load()?;if enable||disable{c.share_diagnostics=enable;save(&c)?;}println!("Optional diagnostics: {}\nThe server always sees the source IP and authenticated device identity. Prompts and approved tool outputs go to the model.",c.share_diagnostics);if c.share_diagnostics{println!("{}",serde_json::to_string_pretty(&diagnostics())?);}else{println!("Optional fields: OS, architecture, CLI version, timezone, OS locale, proxy environment present (boolean), and VPN interface-name hint (boolean or unknown; names not sent). Use --enable to opt in.");}Ok(())},
         Some(Command::Diagnostics)=>{println!("{}",serde_json::to_string_pretty(&llm_platform::diagnostics::collect())?);Ok(())},
         Some(Command::Doctor)=>{let mut c=Client::new(load()?)?;let r=c.http.get(format!("{}/health",c.cfg.server)).send().await?;checked(r).await?;println!("Gateway: reachable");c.token().await?;println!("Session issued (regional policy may be in shadow mode)");c.close().await;Ok(())},
         Some(Command::Models)=>{let mut c=Client::new(load()?)?;let result=c.models().await;c.close().await;println!("{}",serde_json::to_string_pretty(&result?)?);Ok(())},

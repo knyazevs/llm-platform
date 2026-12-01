@@ -15,7 +15,7 @@ fn var(key: &str, default: &str) -> String { env::var(key).unwrap_or_else(|_|def
 fn optional(key: &str) -> Option<String> { env::var(key).ok().filter(|s|!s.trim().is_empty()) }
 fn flag(key: &str, default: bool) -> Result<bool> { match optional(key) { None=>Ok(default),Some(s)=>match s.as_str(){"true"|"1"=>Ok(true),"false"|"0"=>Ok(false),_=>anyhow::bail!("invalid bool: {key}")} } }
 fn number(key: &str, default: u64, min:u64,max:u64) -> Result<u64> { let v=var(key,&default.to_string()).parse::<u64>().with_context(||format!("invalid {key}"))?; anyhow::ensure!((min..=max).contains(&v),"{key} outside allowed range"); Ok(v) }
-struct Config { require_request_proof: bool, bind: SocketAddr, upstream: String, upstream_token: Option<String>, trust_cf: bool, policy: Policy, admin_token: Option<String>, session_ttl: i64, retention: i64, auth_rpm: u32, chat_rpm: u32, concurrency: usize, max_tokens:u64, model:Option<String> }
+struct Config { require_request_proof: bool, bind: SocketAddr, upstream: String, upstream_token: Option<String>, trust_cf: bool, trust_proxy_headers: bool, policy: Policy, admin_token: Option<String>, session_ttl: i64, retention: i64, auth_rpm: u32, chat_rpm: u32, concurrency: usize, max_tokens:u64, model:Option<String> }
 fn parse_upstream_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let u = url::Url::parse(trimmed)?;
@@ -47,7 +47,7 @@ impl Config {
         let upstream_token = optional("UPSTREAM_TOKEN").or_else(|| optional("LM_STUDIO_TOKEN"));
         let countries=|key:&str, default:&str| -> Result<std::collections::HashSet<String>> { var(key,default).split(',').filter(|s|!s.trim().is_empty()).map(|s|llm_platform::policy::country_code(s).context("invalid country code")).collect() };
         let admin_token=optional("ADMIN_TOKEN"); if let Some(t)=&admin_token { anyhow::ensure!(t.len()>=32,"ADMIN_TOKEN must have at least 32 characters"); }
-        Ok(Self {require_request_proof:flag("REQUIRE_REQUEST_PROOF",true)?,bind,upstream,upstream_token,trust_cf:flag("TRUST_CLOUDFLARE",false)?,policy:Policy{mode:var("POLICY_MODE","shadow").parse::<Mode>()?,blocked:countries("BLOCKED_COUNTRIES","RU")?,allowed:countries("ALLOWED_COUNTRIES","")?,verify_anonymous:flag("VERIFY_ANONYMOUS",true)?,verify_country_change:flag("VERIFY_COUNTRY_CHANGE",false)?},admin_token,session_ttl:number("SESSION_TTL_SECONDS",900,60,3600)? as i64,retention:number("EVENT_RETENTION_DAYS",14,1,365)? as i64,auth_rpm:number("AUTH_RPM",30,1,1000)? as u32,chat_rpm:number("CHAT_RPM",30,1,1000)? as u32,concurrency:number("MAX_CONCURRENT",2,1,128)? as usize,max_tokens:number("MAX_OUTPUT_TOKENS",4096,1,131072)?,model:optional("ALLOWED_MODEL") })
+        Ok(Self {require_request_proof:flag("REQUIRE_REQUEST_PROOF",true)?,bind,upstream,upstream_token,trust_cf:flag("TRUST_CLOUDFLARE",false)?,trust_proxy_headers:flag("TRUST_PROXY_HEADERS",false)?,policy:Policy{mode:var("POLICY_MODE","shadow").parse::<Mode>()?,blocked:countries("BLOCKED_COUNTRIES","RU")?,allowed:countries("ALLOWED_COUNTRIES","")?,verify_anonymous:flag("VERIFY_ANONYMOUS",true)?,verify_country_change:flag("VERIFY_COUNTRY_CHANGE",false)?},admin_token,session_ttl:number("SESSION_TTL_SECONDS",900,60,3600)? as i64,retention:number("EVENT_RETENTION_DAYS",14,1,365)? as i64,auth_rpm:number("AUTH_RPM",30,1,1000)? as u32,chat_rpm:number("CHAT_RPM",30,1,1000)? as u32,concurrency:number("MAX_CONCURRENT",2,1,128)? as usize,max_tokens:number("MAX_OUTPUT_TOKENS",4096,1,131072)?,model:optional("ALLOWED_MODEL") })
     }
 }
 #[derive(Default)] struct Rate { entries: HashMap<String,(Instant,u32)> }
@@ -64,11 +64,22 @@ fn limit_error()->ApiError { ApiError(StatusCode::TOO_MANY_REQUESTS,"rate_limit"
 fn bearer(h:&HeaderMap)->ApiResult<&str>{ if h.get_all(header::AUTHORIZATION).iter().count()!=1{return Err(auth_error())} let s=h.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("Bearer ")).filter(|v|!v.is_empty()&&v.len()<=512).ok_or_else(auth_error)?; Ok(s) }
 fn lock_store(a:&App)->ApiResult<MutexGuard<'_,Store>> { a.store.lock().map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"internal_error","Storage unavailable")) }
 fn limit(a:&App,key:String,n:u32)->ApiResult<()> { if a.rate.lock().map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"internal_error","Rate limiter unavailable"))?.allow(key,n) {Ok(())} else {Err(limit_error())} }
+fn proxy_client_ip(h:&HeaderMap)->Option<IpAddr> {
+    if let Some(ip)=h.get("x-real-ip").and_then(|x|x.to_str().ok()).and_then(|x|x.trim().parse::<IpAddr>().ok()) {
+        return Some(ip);
+    }
+    h.get("x-forwarded-for")
+        .and_then(|x|x.to_str().ok())
+        .and_then(|x|x.split(',').next())
+        .and_then(|x|x.trim().parse::<IpAddr>().ok())
+}
 fn network(a:&App,peer:SocketAddr,h:&HeaderMap)->ApiResult<(IpAddr,Network)> {
     let (ip,country)=if a.cfg.trust_cf && peer.ip().is_loopback() {
         // No fallback to socket IP in tunnel mode; missing trusted metadata is an error.
         let ip=h.get("cf-connecting-ip").and_then(|x|x.to_str().ok()).and_then(|x|x.parse::<IpAddr>().ok()).ok_or(ApiError(StatusCode::BAD_REQUEST,"missing_edge_ip","Missing trusted edge metadata"))?;
         (ip,h.get("cf-ipcountry").and_then(|x|x.to_str().ok()))
+    } else if a.cfg.trust_proxy_headers && peer.ip().is_loopback() {
+        (proxy_client_ip(h).unwrap_or(peer.ip()), None)
     } else {(peer.ip(),None)};
     Ok((ip,a.geo.lookup(ip,country)))
 }
@@ -299,5 +310,15 @@ mod tests {
         assert!(parse_upstream_url("https://user:pass@routerai.ru/api/v1").is_err());
         assert!(parse_upstream_url("https://routerai.ru/api/v1?foo=bar").is_err());
         assert!(parse_upstream_url("ftp://routerai.ru/api/v1").is_err());
+    }
+
+    #[test]
+    fn extracts_proxy_client_ip() {
+        use super::proxy_client_ip;
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.5, 172.18.0.3".parse().unwrap());
+        assert_eq!(proxy_client_ip(&h), Some("203.0.113.5".parse().unwrap()));
+        h.insert("x-real-ip", "198.51.100.42".parse().unwrap());
+        assert_eq!(proxy_client_ip(&h), Some("198.51.100.42".parse().unwrap()));
     }
 }

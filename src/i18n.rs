@@ -205,8 +205,8 @@ pub fn factor_info<'a>(lang: Lang, factor: &'a str) -> FactorInfo<'a> {
             impact: "Никогда не отменяет запрет по стране (deny) или конфликт GeoIP.",
         },
         (Lang::Ru, "client_report_shared") => FactorInfo {
-            title: "Отправлен ли отчёт диагностики CLI",
-            what: "Включена ли на клиенте добровольная передача локальных сигналов (llm privacy --enable).",
+            title: "Отчёт диагностики CLI",
+            what: "Передаёт ли клиент базовые технические сигналы (ОС, архитектура, версия, локаль, таймзона, наличие прокси/VPN).",
             impact: "Если выключено (false), клиентские поля ниже не передаются на сервер.",
         },
         (Lang::Ru, "client_proxy_env_present") => FactorInfo {
