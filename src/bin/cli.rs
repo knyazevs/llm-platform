@@ -172,6 +172,33 @@ async fn consume_sse<S>(stream:S)->Result<Value> where S:futures_util::Stream<It
     if !buf.is_empty(){let line=std::str::from_utf8(&buf)?.trim_end_matches('\r');if let Some(s)=line.strip_prefix("data:"){if !data.is_empty(){data.push('\n');}data.push_str(s.trim_start());}}
     if !data.is_empty()&&!c.done{c.event(&data)?;}println!();c.message()
 }
+fn default_model_from_list(v:&Value)->Option<String> {
+    let arr = v.get("data")?.as_array()?;
+    let mut best: Option<(f64, String)> = None;
+    for m in arr {
+        let id = match m.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()) {
+            Some(id) => id,
+            None => continue,
+        };
+        if let Some(arch) = m.get("architecture").and_then(Value::as_object) {
+            let has_text_in = arch.get("input_modalities").and_then(Value::as_array).is_some_and(|a|a.iter().any(|x|x=="text"));
+            let has_text_out = arch.get("output_modalities").and_then(Value::as_array).is_some_and(|a|a.iter().any(|x|x=="text"));
+            if !has_text_in || !has_text_out { continue; }
+        }
+        let p = m.get("pricing").and_then(|p| {
+            let pr = p.get("prompt").and_then(|x| x.as_str().and_then(|s|s.parse::<f64>().ok()).or_else(||x.as_f64()))?;
+            let cp = p.get("completion").and_then(|x| x.as_str().and_then(|s|s.parse::<f64>().ok()).or_else(||x.as_f64()))?;
+            (pr > 0.0 && cp > 0.0).then_some(pr + cp)
+        });
+        if let Some(cost) = p {
+            if best.as_ref().is_none_or(|(b, _)| cost < *b) {
+                best = Some((cost, id.to_string()));
+            }
+        }
+    }
+    best.map(|(_, id)| id).or_else(|| v.pointer("/data/0/id").and_then(Value::as_str).map(str::to_owned))
+}
+
 async fn run(args:Args)->Result<()> {
     let cfg=load()?;let mut client=Client::new(cfg)?;
     let result=run_session(args,&mut client).await;
@@ -179,7 +206,7 @@ async fn run(args:Args)->Result<()> {
     result
 }
 async fn run_session(args:Args,client:&mut Client)->Result<()> {
-    let _=client.token().await.context("If access is denied, run llm access for the current server explanation")?;let mut model=match args.model.or_else(||client.cfg.model.clone()){Some(m)=>m,None=>{let m=client.models().await?;m.pointer("/data/0/id").and_then(Value::as_str).context("No models. Load one in LM Studio or specify --model")?.to_string()}};
+    let _=client.token().await.context("If access is denied, run llm access for the current server explanation")?;let mut model=match args.model.or_else(||client.cfg.model.clone()){Some(m)=>m,None=>{let m=client.models().await?;default_model_from_list(&m).context("No models available; specify --model")?}};
     let workspace=cli_tools::Workspace::new(args.workspace,args.shell)?;
     let mut mcp=match &args.mcp_config {Some(p)=>Registry::load(p,&workspace.root,true).await?,None=>Registry::default()};
     let one_shot=args.prompt.is_some();let mut agent=args.agent&&!one_shot;let mut plan=args.read_only;
@@ -274,4 +301,4 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
         None=>run(args).await,
     }
 }
-#[cfg(test)] mod tests {use super::*;#[test]fn rejects_insecure_remote(){assert!(validate_server("http://example.com").is_err());assert!(validate_server("https://example.com/v1").is_err());assert!(validate_server("http://127.0.0.1:8080").is_ok());}#[test]fn assembles_tool_delta(){let mut c=Completion::default();c.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#).unwrap();c.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#).unwrap();assert_eq!(c.message().unwrap()["tool_calls"][0]["function"]["arguments"],"{\"path\":\"a\"}");}#[test]fn truncated_stream_fails(){assert!(Completion::default().message().is_err());}}
+#[cfg(test)] mod tests {use super::*;#[test]fn rejects_insecure_remote(){assert!(validate_server("http://example.com").is_err());assert!(validate_server("https://example.com/v1").is_err());assert!(validate_server("http://127.0.0.1:8080").is_ok());}#[test]fn picks_cheapest_text_model(){let v=json!({"data":[{"id":"img/flux","architecture":{"input_modalities":["text"],"output_modalities":["image"]},"pricing":{"prompt":"0","completion":"0"}},{"id":"exp/big","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"pricing":{"prompt":"0.01","completion":"0.02"}},{"id":"cheap/chat","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"pricing":{"prompt":"0.0001","completion":"0.0002"}}]});assert_eq!(default_model_from_list(&v).as_deref(),Some("cheap/chat"));assert_eq!(default_model_from_list(&json!({"data":[{"id":"local-model"}]})).as_deref(),Some("local-model"));}#[test]fn assembles_tool_delta(){let mut c=Completion::default();c.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#).unwrap();c.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#).unwrap();assert_eq!(c.message().unwrap()["tool_calls"][0]["function"]["arguments"],"{\"path\":\"a\"}");}#[test]fn truncated_stream_fails(){assert!(Completion::default().message().is_err());}}
