@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY deploy ./deploy
+COPY tests/fixtures ./tests/fixtures
 
 RUN cargo build --release --locked --bin llm-gateway --bin llm-risk-lab
 
