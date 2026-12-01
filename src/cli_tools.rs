@@ -65,7 +65,14 @@ impl Workspace {
         let is_read = matches!(name, "list_files" | "read_file" | "search" | "system_info" | "git_status" | "git_diff");
         let auto = *approval == ApprovalMode::Auto || (*approval == ApprovalMode::AutoRead && is_read);
         if auto {
-            println!("[auto] {name}");
+            let preview = match name {
+                "shell" => format!(": {}", clip(arg("command").unwrap_or(""), 120)),
+                "run_script" => format!(" ({})", arg("language").unwrap_or("")),
+                "read_file" | "write_file" | "git_diff" => format!(": {}", arg("path").unwrap_or("")),
+                "search" => format!(": {}", arg("query").unwrap_or("")),
+                _ => String::new(),
+            };
+            println!("[auto] {name}{preview}");
         } else {
             let preview=serde_json::to_string_pretty(&v)?;println!("\nTool requested: {name}\n{preview}\nApprove? [y/N/a(ll)] ");io::stdout().flush()?;let mut reply=String::new();io::stdin().read_line(&mut reply)?;
             match reply.trim() {
