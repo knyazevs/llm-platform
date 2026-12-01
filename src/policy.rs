@@ -136,29 +136,114 @@ impl Policy {
     is_anonymous: bool, is_anonymous_vpn: bool, is_hosting_provider: bool,
     is_public_proxy: bool, is_residential_proxy: bool, is_tor_exit_node: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CidrNet {
+    V4(u32, u32),
+    V6(u128, u128),
+}
+impl CidrNet {
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if let Some((ip_s, pfx_s)) = s.split_once('/') {
+            let ip: IpAddr = ip_s.trim().parse().ok()?;
+            let pfx: u32 = pfx_s.trim().parse().ok()?;
+            match ip {
+                IpAddr::V4(v4) if pfx <= 32 => {
+                    let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+                    Some(Self::V4(u32::from(v4) & mask, mask))
+                }
+                IpAddr::V6(v6) if pfx <= 128 => {
+                    let mask = if pfx == 0 { 0 } else { !0u128 << (128 - pfx) };
+                    Some(Self::V6(u128::from(v6) & mask, mask))
+                }
+                _ => None,
+            }
+        } else {
+            match s.parse::<IpAddr>().ok()? {
+                IpAddr::V4(v4) => Some(Self::V4(u32::from(v4), !0u32)),
+                IpAddr::V6(v6) => Some(Self::V6(u128::from(v6), !0u128)),
+            }
+        }
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4(net, mask), IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6(net, mask), IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
 pub struct GeoDb {
     country: Option<Reader<Vec<u8>>>, asn: Option<Reader<Vec<u8>>>, anon: Option<Reader<Vec<u8>>>,
     tor_exits: HashSet<IpAddr>,
+    vpn_cidrs: Vec<CidrNet>,
 }
 pub fn timezone_country(tz: &str) -> Option<&'static str> {
-    let t = tz.trim();
-    if matches!(t, "Europe/Moscow" | "Europe/Kaliningrad" | "Europe/Samara" | "Europe/Volgograd" | "Europe/Saratov" | "Europe/Astrakhan" | "Europe/Ulyanovsk" | "Europe/Kirov" | "Asia/Yekaterinburg" | "Asia/Omsk" | "Asia/Novosibirsk" | "Asia/Barnaul" | "Asia/Tomsk" | "Asia/Novokuznetsk" | "Asia/Krasnoyarsk" | "Asia/Irkutsk" | "Asia/Chita" | "Asia/Yakutsk" | "Asia/Khandyga" | "Asia/Vladivostok" | "Asia/Ust-Nera" | "Asia/Magadan" | "Asia/Sakhalin" | "Asia/Srednekolymsk" | "Asia/Kamchatka" | "Asia/Anadyr") {
-        Some("RU")
-    } else if matches!(t, "Europe/Berlin" | "Europe/Busingen") { Some("DE") }
-    else if t == "Europe/Amsterdam" { Some("NL") }
-    else if t == "Europe/London" { Some("GB") }
-    else if t == "Europe/Paris" { Some("FR") }
-    else if t == "Europe/Warsaw" { Some("PL") }
-    else if matches!(t, "Europe/Kyiv" | "Europe/Kiev") { Some("UA") }
-    else if t == "Europe/Minsk" { Some("BY") }
-    else if matches!(t, "Asia/Almaty" | "Asia/Qyzylorda" | "Asia/Aqtobe" | "Asia/Aqtau" | "Asia/Atyrau" | "Asia/Oral") { Some("KZ") }
-    else if matches!(t, "Europe/Istanbul" | "Asia/Istanbul") { Some("TR") }
-    else if t == "Europe/Helsinki" { Some("FI") }
-    else if t == "Europe/Stockholm" { Some("SE") }
-    else if t == "Europe/Zurich" { Some("CH") }
-    else if t == "Europe/Vienna" { Some("AT") }
-    else if matches!(t, "America/New_York" | "America/Chicago" | "America/Denver" | "America/Los_Angeles" | "America/Phoenix" | "America/Anchorage" | "Pacific/Honolulu") { Some("US") }
-    else { None }
+    match tz.trim() {
+        "Europe/Moscow" | "Europe/Kaliningrad" | "Europe/Samara" | "Europe/Volgograd"
+        | "Europe/Saratov" | "Europe/Astrakhan" | "Europe/Ulyanovsk" | "Europe/Kirov"
+        | "Asia/Yekaterinburg" | "Asia/Omsk" | "Asia/Novosibirsk" | "Asia/Barnaul"
+        | "Asia/Tomsk" | "Asia/Novokuznetsk" | "Asia/Krasnoyarsk" | "Asia/Irkutsk"
+        | "Asia/Chita" | "Asia/Yakutsk" | "Asia/Khandyga" | "Asia/Vladivostok"
+        | "Asia/Ust-Nera" | "Asia/Magadan" | "Asia/Sakhalin" | "Asia/Srednekolymsk"
+        | "Asia/Kamchatka" | "Asia/Anadyr" => Some("RU"),
+        "Europe/Berlin" | "Europe/Busingen" => Some("DE"),
+        "Europe/Amsterdam" => Some("NL"),
+        "Europe/London" => Some("GB"),
+        "Europe/Paris" => Some("FR"),
+        "Europe/Warsaw" => Some("PL"),
+        "Europe/Kyiv" | "Europe/Kiev" | "Europe/Uzhgorod" | "Europe/Zaporozhye" | "Europe/Simferopol" => Some("UA"),
+        "Europe/Minsk" => Some("BY"),
+        "Asia/Almaty" | "Asia/Qyzylorda" | "Asia/Qostanay" | "Asia/Aqtobe" | "Asia/Aqtau" | "Asia/Atyrau" | "Asia/Oral" => Some("KZ"),
+        "Asia/Tashkent" | "Asia/Samarkand" => Some("UZ"),
+        "Asia/Tbilisi" => Some("GE"),
+        "Asia/Yerevan" => Some("AM"),
+        "Asia/Baku" => Some("AZ"),
+        "Asia/Bishkek" => Some("KG"),
+        "Asia/Dushanbe" => Some("TJ"),
+        "Asia/Ashgabat" => Some("TM"),
+        "Europe/Istanbul" | "Asia/Istanbul" => Some("TR"),
+        "Europe/Helsinki" => Some("FI"),
+        "Europe/Stockholm" => Some("SE"),
+        "Europe/Oslo" => Some("NO"),
+        "Europe/Copenhagen" => Some("DK"),
+        "Europe/Zurich" => Some("CH"),
+        "Europe/Vienna" => Some("AT"),
+        "Europe/Brussels" => Some("BE"),
+        "Europe/Madrid" | "Atlantic/Canary" | "Africa/Ceuta" => Some("ES"),
+        "Europe/Rome" => Some("IT"),
+        "Europe/Lisbon" | "Atlantic/Madeira" | "Atlantic/Azores" => Some("PT"),
+        "Europe/Prague" => Some("CZ"),
+        "Europe/Budapest" => Some("HU"),
+        "Europe/Bucharest" => Some("RO"),
+        "Europe/Sofia" => Some("BG"),
+        "Europe/Athens" => Some("GR"),
+        "Europe/Belgrade" => Some("RS"),
+        "Europe/Riga" => Some("LV"),
+        "Europe/Tallinn" => Some("EE"),
+        "Europe/Vilnius" => Some("LT"),
+        "Europe/Chisinau" => Some("MD"),
+        "Europe/Dublin" => Some("IE"),
+        "Asia/Dubai" => Some("AE"),
+        "Asia/Jerusalem" | "Asia/Tel_Aviv" => Some("IL"),
+        "Asia/Tokyo" => Some("JP"),
+        "Asia/Seoul" => Some("KR"),
+        "Asia/Shanghai" | "Asia/Urumqi" | "Asia/Hong_Kong" => Some("CN"),
+        "Asia/Singapore" => Some("SG"),
+        "Asia/Kolkata" | "Asia/Calcutta" => Some("IN"),
+        "Asia/Bangkok" => Some("TH"),
+        "Asia/Ho_Chi_Minh" | "Asia/Saigon" => Some("VN"),
+        "Asia/Jakarta" | "Asia/Makassar" | "Asia/Jayapura" => Some("ID"),
+        "Australia/Sydney" | "Australia/Melbourne" | "Australia/Brisbane" | "Australia/Perth" | "Australia/Adelaide" => Some("AU"),
+        "Pacific/Auckland" => Some("NZ"),
+        "America/Toronto" | "America/Vancouver" | "America/Edmonton" | "America/Winnipeg" | "America/Halifax" => Some("CA"),
+        "America/Mexico_City" | "America/Cancun" | "America/Monterrey" | "America/Tijuana" => Some("MX"),
+        "America/Sao_Paulo" | "America/Fortaleza" | "America/Manaus" => Some("BR"),
+        "America/Argentina/Buenos_Aires" => Some("AR"),
+        "America/New_York" | "America/Detroit" | "America/Chicago" | "America/Denver"
+        | "America/Los_Angeles" | "America/Phoenix" | "America/Anchorage" | "Pacific/Honolulu" => Some("US"),
+        _ => None,
+    }
 }
 pub fn timezone_mismatch(country: Option<&str>, tz: Option<&str>) -> Option<bool> {
     let c = country?;
@@ -201,7 +286,7 @@ impl GeoDb {
         for (db, kind) in [(&country, "Country"), (&asn, "ASN"), (&anon, "Anonymous")] {
             if let Some(db) = db { anyhow::ensure!(db.metadata.database_type.contains(kind), "wrong MMDB type; expected {kind}"); }
         }
-        Ok(Self { country, asn, anon, tor_exits: HashSet::new() })
+        Ok(Self { country, asn, anon, tor_exits: HashSet::new(), vpn_cidrs: Vec::new() })
     }
     pub fn with_tor_exits(mut self, path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).with_context(|| format!("cannot read Tor exit list {}", path.display()))?;
@@ -209,6 +294,15 @@ impl GeoDb {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
             if let Ok(ip) = trimmed.parse::<IpAddr>() { self.tor_exits.insert(ip); }
+        }
+        Ok(self)
+    }
+    pub fn with_vpn_cidrs(mut self, path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path).with_context(|| format!("cannot read VPN CIDR list {}", path.display()))?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+            if let Some(net) = CidrNet::parse(trimmed) { self.vpn_cidrs.push(net); }
         }
         Ok(self)
     }
@@ -224,6 +318,7 @@ impl GeoDb {
         let asn = asn_rec.as_ref().and_then(|x| x.autonomous_system_number);
         let asn_hosting = asn_rec.as_ref().and_then(|x| x.autonomous_system_organization.as_deref()).is_some_and(is_known_hosting_org);
         let is_tor = self.tor_exits.contains(&ip);
+        let is_vpn_cidr = self.vpn_cidrs.iter().any(|c| c.contains(ip));
         // Anonymous IP databases are sparse: AddressNotFound in a loaded DB means no listed match,
         // not proof that the network is residential or that no VPN exists.
         let (rep, reputation_known) = match self.anon.as_ref().map(|r| r.lookup::<AnonymousRecord>(ip)) {
@@ -232,7 +327,7 @@ impl GeoDb {
             _ => (AnonymousRecord::default(), false),
         };
         Network { country, country_source, alternate_country, asn, hosting: rep.is_hosting_provider || asn_hosting,
-            anonymous: rep.is_anonymous || rep.is_anonymous_vpn || rep.is_public_proxy || rep.is_residential_proxy || rep.is_tor_exit_node || is_tor,
+            anonymous: rep.is_anonymous || rep.is_anonymous_vpn || rep.is_public_proxy || rep.is_residential_proxy || rep.is_tor_exit_node || is_tor || is_vpn_cidr,
             reputation_known, country_conflict }
     }
 }
@@ -267,5 +362,9 @@ impl GeoDb {
         let e = policy(Mode::Enforce).evaluate(&de(), Some(&r));
         assert!(e.reasons.contains(&"client_timezone_mismatch_advisory".to_string()));
         assert_eq!(e.effective, Decision::Allow);
+        let c = CidrNet::parse("192.0.2.0/24").unwrap();
+        assert!(c.contains("192.0.2.42".parse().unwrap()));
+        assert!(!c.contains("192.0.3.1".parse().unwrap()));
+        assert_eq!(timezone_country("Asia/Tokyo"), Some("JP"));
     }
 }

@@ -221,6 +221,9 @@ fn load_geo(cfg: &Config) -> Result<GeoDb> {
     if let Some(tor_path)=optional("TOR_EXIT_LIST").map(PathBuf::from) {
         geo=geo.with_tor_exits(&tor_path)?;
     }
+    if let Some(vpn_path)=optional("VPN_CIDR_LIST").map(PathBuf::from) {
+        geo=geo.with_vpn_cidrs(&vpn_path)?;
+    }
     anyhow::ensure!(cfg.policy.mode==Mode::Shadow || cfg.trust_cf || country.is_some(),"enforced policy requires country MMDB or trusted Cloudflare metadata");
     if cfg.policy.mode==Mode::Strict {anyhow::ensure!(anon.is_some(),"strict requires GEO_ANONYMOUS_DB");}
     Ok(geo)

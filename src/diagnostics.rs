@@ -40,10 +40,25 @@ fn locale() -> (Option<String>, &'static str) {
     }
     (None, "unavailable")
 }
+#[cfg(windows)]
+fn windows_system_proxy_enabled() -> bool {
+    std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "/v", "ProxyEnable"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_some_and(|s| s.contains("0x1"))
+}
+#[cfg(not(windows))]
+fn windows_system_proxy_enabled() -> bool { false }
+
 fn vpn_name_hint(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["tun", "tap", "utun", "wg", "ppp", "wireguard", "tailscale", "openvpn", "wintun"]
-        .iter().any(|prefix| n.starts_with(*prefix))
+    ["tun", "tap", "utun", "wg", "ppp", "wireguard", "tailscale", "openvpn", "wintun",
+     "amnezia", "sing-box", "singbox", "clash", "mihomo", "nekoray", "xray", "v2ray",
+     "zerotier", "nordlynx", "mullvad", "proton"]
+        .iter().any(|prefix| n.starts_with(*prefix) || n.contains(prefix))
 }
 fn vpn_interface_hint() -> Option<bool> {
     if_addrs::get_if_addrs().ok().map(|ifs| ifs.iter().any(|i| vpn_name_hint(&i.name)))
@@ -65,7 +80,7 @@ pub fn collect() -> Preview {
     };
     let report = ClientReport {
         version: env!("CARGO_PKG_VERSION").into(), os: env::consts::OS.into(), arch: env::consts::ARCH.into(), timezone, locale,
-        proxy_env_present: ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].iter().any(|k| env::var_os(k).is_some_and(|x| !x.is_empty())),
+        proxy_env_present: ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"].iter().any(|k| env::var_os(k).is_some_and(|x| !x.is_empty())) || windows_system_proxy_enabled(),
         vpn_interface_hint: vpn,
     };
     Preview { report, quality }
