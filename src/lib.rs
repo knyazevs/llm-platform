@@ -13,3 +13,4 @@ pub mod tui;
 pub mod request_auth;
 
 pub mod access;
+pub mod i18n;

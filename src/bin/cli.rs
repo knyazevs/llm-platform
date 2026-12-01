@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use llm_platform::protocol::*;
 use llm_platform::mcp::Registry;
 use llm_platform::chat_history::{History,context_window};
+use llm_platform::i18n::{self, Lang};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,env,fs,io::{self,IsTerminal,Write},path::PathBuf,time::Duration};
@@ -24,6 +25,7 @@ struct Args {
     #[arg(long,requires="agent")] git:bool,
     #[arg(long,requires="agent",conflicts_with_all=["read_only","prompt"])] mcp_config:Option<PathBuf>,
     #[arg(long,conflicts_with="prompt")] tui:bool,
+    #[arg(long,global=true,env="LLM_LANG")] lang:Option<String>,
 }
 #[derive(Subcommand)] enum Command {
     Login { #[arg(long)] server:String, #[arg(long)] code:Option<String>, #[arg(long)] model:Option<String>, #[arg(long)] share_diagnostics:bool, #[arg(long)] insecure_file_key:bool },
@@ -118,23 +120,25 @@ impl Client {
     }
     async fn close(&mut self){if let Some(s)=self.session.take(){let _=self.signed(&s.token,reqwest::Method::POST,"/auth/logout",vec![]).timeout(Duration::from_secs(5)).send().await;}}
 }
-fn display_access(v:&Value,as_json:bool,plain:bool)->Result<()> {
+fn display_access(v:&Value,as_json:bool,plain:bool,lang:Lang)->Result<()> {
     anyhow::ensure!(v["schema_version"]==1,"Unknown access report format");
     if as_json {println!("{}",serde_json::to_string_pretty(v)?);return Ok(())}
     if !plain && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return llm_platform::tui::show_access(v);
+        return llm_platform::tui::show_access(v, lang);
     }
     for (label,key) in [("Access status","access_status"),("Risk level","risk_level"),("Risk score (0-100)","risk_score"),("Policy mode","policy_mode"),("Calculated decision","calculated_decision"),("Effective regional decision","effective_regional_decision"),("Checked at (Unix seconds)","checked_at")] {
         let x=&v[key];println!("{label}: {}",terminal_safe(&x.as_str().map(str::to_owned).unwrap_or_else(||x.to_string())));
     }
-    println!("{}",terminal_safe(v["risk_score_note"].as_str().unwrap_or("")));
+    println!("{}",terminal_safe(&i18n::tr_server_text(lang, v["risk_score_note"].as_str().unwrap_or(""))));
     println!("\nReasons: {}",v["reasons"]);
     println!("\nFactors (null = unavailable / not applicable):");
     for f in v["factors"].as_array().context("missing factors")? {
-        println!("  {}: {} [score floor: {}] — {}",terminal_safe(f["factor"].as_str().unwrap_or("?")),f["value"],f["score_floor"],terminal_safe(f["note"].as_str().unwrap_or("")));
+        let fname=f["factor"].as_str().unwrap_or("?");
+        let info=i18n::factor_info(lang, fname);
+        println!("  {} ({}): {} [score floor: {}] — {}",terminal_safe(info.title),terminal_safe(fname),f["value"],f["score_floor"],terminal_safe(info.what));
     }
     for (heading,key) in [("Next steps","next_steps"),("Limitations","limitations")] {
-        println!("\n{heading}:");for item in v[key].as_array().context("invalid report")? {println!("  - {}",terminal_safe(item.as_str().unwrap_or("")));}
+        println!("\n{heading}:");for item in v[key].as_array().context("invalid report")? {println!("  - {}",terminal_safe(&i18n::tr_server_text(lang, item.as_str().unwrap_or(""))));}
     } Ok(())
 }
 #[derive(Default)] struct ToolDelta {id:String,name:String,arguments:String}
@@ -188,7 +192,7 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
             "/help"=>{println!("/exit /clear /status /access /context /permissions /plan /agent /chat /mcp. Every tool requires explicit confirmation.");continue},
             "/clear"=>{if let (Some(h),Some(c))=(&store,&mut conversation){h.save(c,&messages[..1])?;}messages.truncate(1);continue},
             "/status"=>{println!("Model: {}; agent: {agent}; plan: {plan}; saved: {}",terminal_safe(&model),conversation.is_some());continue},
-            "/access"=>{match client.access().await.and_then(|v|display_access(&v,false,false)){Ok(())=>{},Err(e)=>eprintln!("{}",terminal_safe(&format!("Access report unavailable: {e:#}")))}continue},
+            "/access"=>{match client.access().await.and_then(|v|display_access(&v,false,false,Lang::detect(args.lang.as_deref()))){Ok(())=>{},Err(e)=>eprintln!("{}",terminal_safe(&format!("Access report unavailable: {e:#}")))}continue},
             "/context"=>{println!("Full transcript: {} messages, {} JSON bytes. Request budget: {} bytes (not tokens).",messages.len(),serde_json::to_vec(&messages)?.len(),args.context_bytes);continue},
             "/permissions"=>{println!("Read: ask; write: {}; shell: {}; Git: {}; all enabled tools require confirmation. MCP: {}.",if plan||!agent{"disabled"}else{"ask"},if plan||!agent||!args.shell{"disabled"}else{"ask"},if agent&&args.git{"ask"}else{"disabled"},if agent&&!plan&&mcp.len()>0{"ask"}else{"disabled"});continue},
             "/mcp"=>{println!("{}",serde_json::to_string_pretty(&mcp.definitions().collect::<Vec<_>>())?);continue},
@@ -220,12 +224,12 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
     Ok(())
 }
 #[tokio::main] async fn main()->Result<()> {
-    let args=Args::parse();match args.command {
+    let args=Args::parse();let lang=Lang::detect(args.lang.as_deref());match args.command {
         Some(Command::Login{server,code,model,share_diagnostics,insecure_file_key})=>login(server,code,model,share_diagnostics,insecure_file_key).await,
         Some(Command::MigrateKey)=>migrate_key(),
         Some(Command::Logout)=>{let p=config_path()?;if p.exists(){let c=load()?;if c.secret_key.is_none(){match credential(&c.device_id)?.delete_credential(){Ok(())|Err(keyring::Error::NoEntry)=>{},Err(e)=>return Err(e.into())}}fs::remove_file(p)?;}println!("Local identity removed. Ask administrator to revoke the device for immediate server-side invalidation.");Ok(())},
         Some(Command::Status)=>{let c=load()?;println!("Server: {}\nDevice: {}\nModel: {:?}\nDiagnostics: {}\nKey storage: {}",c.server,c.device_id,c.model,c.share_diagnostics,if c.insecure_file_key{"insecure test file"}else if c.secret_key.is_some(){"legacy file; run migrate-key"}else{"OS credential store"});Ok(())},
-        Some(Command::Access{json,plain})=>{let c=Client::new(load()?)?;let v=c.access().await?;display_access(&v,json,plain)},
+        Some(Command::Access{json,plain})=>{let c=Client::new(load()?)?;let v=c.access().await?;display_access(&v,json,plain,lang)},
         Some(Command::Privacy{enable,disable})=>{let mut c=load()?;if enable||disable{c.share_diagnostics=enable;save(&c)?;}println!("Optional diagnostics: {}\nThe server always sees the source IP and authenticated device identity. Prompts and approved tool outputs go to the model.",c.share_diagnostics);if c.share_diagnostics{println!("{}",serde_json::to_string_pretty(&diagnostics())?);}else{println!("Optional fields: OS, architecture, CLI version, timezone, OS locale, proxy environment present (boolean), and VPN interface-name hint (boolean or unknown; names not sent). Use --enable to opt in.");}Ok(())},
         Some(Command::Diagnostics)=>{println!("{}",serde_json::to_string_pretty(&llm_platform::diagnostics::collect())?);Ok(())},
         Some(Command::Doctor)=>{let mut c=Client::new(load()?)?;let r=c.http.get(format!("{}/health",c.cfg.server)).send().await?;checked(r).await?;println!("Gateway: reachable");c.token().await?;println!("Session issued (regional policy may be in shadow mode)");c.close().await;Ok(())},
