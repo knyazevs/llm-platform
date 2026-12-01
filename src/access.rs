@@ -31,6 +31,7 @@ pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str
         {"factor":"client_proxy_env_present","value":r.map(|x|x.proxy_env_present),"note":"Advisory only; no score or decision change."},
         {"factor":"client_vpn_interface_hint","value":r.and_then(|x|x.vpn_interface_hint),"note":"Advisory only; no score or decision change."},
         {"factor":"client_timezone","value":r.and_then(|x|x.timezone.as_deref()),"note":"Not used to score or block."},
+        {"factor":"client_timezone_mismatch","value":crate::policy::timezone_mismatch(n.country.as_deref(), r.and_then(|x|x.timezone.as_deref())),"note":"Advisory comparison of client timezone vs observed IP country."},
         {"factor":"client_locale","value":r.and_then(|x|x.locale.as_deref()),"note":"Not used to score or block."},
         {"factor":"client_os","value":r.map(|x|x.os.as_str()),"note":"Not used to score or block."},
         {"factor":"client_arch","value":r.map(|x|x.arch.as_str()),"note":"Not used to score or block."},

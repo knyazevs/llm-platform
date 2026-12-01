@@ -62,6 +62,9 @@ impl Policy {
         // Client-side signals never independently change a regional access decision.
         if report.is_some_and(|r| r.proxy_env_present) { reasons.push("client_proxy_env_advisory".into()); }
         if report.is_some_and(|r| r.vpn_interface_hint == Some(true)) { reasons.push("client_vpn_interface_advisory".into()); }
+        if timezone_mismatch(net.country.as_deref(), report.and_then(|r| r.timezone.as_deref())) == Some(true) {
+            reasons.push("client_timezone_mismatch_advisory".into());
+        }
         let decision = if blocked || not_allowed { Decision::Deny }
             else if net.country.is_none() || net.country_conflict || (self.verify_anonymous && net.anonymous)
                 || (self.mode == Mode::Strict && (!net.reputation_known || net.hosting || net.anonymous)) { Decision::Verify }
@@ -96,13 +99,52 @@ impl Policy {
 // Own deserialization structs keep the MaxMind schema surface small.
 #[derive(Deserialize)] struct CountryRecord { country: Option<CountryCode> }
 #[derive(Deserialize)] struct CountryCode { iso_code: Option<String> }
-#[derive(Deserialize)] struct AsnRecord { autonomous_system_number: Option<u32> }
+#[derive(Deserialize)] struct AsnRecord {
+    autonomous_system_number: Option<u32>,
+    autonomous_system_organization: Option<String>,
+}
 #[derive(Default, Deserialize)] #[serde(default)] struct AnonymousRecord {
     is_anonymous: bool, is_anonymous_vpn: bool, is_hosting_provider: bool,
     is_public_proxy: bool, is_residential_proxy: bool, is_tor_exit_node: bool,
 }
 pub struct GeoDb {
     country: Option<Reader<Vec<u8>>>, asn: Option<Reader<Vec<u8>>>, anon: Option<Reader<Vec<u8>>>,
+    tor_exits: HashSet<IpAddr>,
+}
+pub fn timezone_country(tz: &str) -> Option<&'static str> {
+    let t = tz.trim();
+    if matches!(t, "Europe/Moscow" | "Europe/Kaliningrad" | "Europe/Samara" | "Europe/Volgograd" | "Europe/Saratov" | "Europe/Astrakhan" | "Europe/Ulyanovsk" | "Europe/Kirov" | "Asia/Yekaterinburg" | "Asia/Omsk" | "Asia/Novosibirsk" | "Asia/Barnaul" | "Asia/Tomsk" | "Asia/Novokuznetsk" | "Asia/Krasnoyarsk" | "Asia/Irkutsk" | "Asia/Chita" | "Asia/Yakutsk" | "Asia/Khandyga" | "Asia/Vladivostok" | "Asia/Ust-Nera" | "Asia/Magadan" | "Asia/Sakhalin" | "Asia/Srednekolymsk" | "Asia/Kamchatka" | "Asia/Anadyr") {
+        Some("RU")
+    } else if matches!(t, "Europe/Berlin" | "Europe/Busingen") { Some("DE") }
+    else if t == "Europe/Amsterdam" { Some("NL") }
+    else if t == "Europe/London" { Some("GB") }
+    else if t == "Europe/Paris" { Some("FR") }
+    else if t == "Europe/Warsaw" { Some("PL") }
+    else if matches!(t, "Europe/Kyiv" | "Europe/Kiev") { Some("UA") }
+    else if t == "Europe/Minsk" { Some("BY") }
+    else if matches!(t, "Asia/Almaty" | "Asia/Qyzylorda" | "Asia/Aqtobe" | "Asia/Aqtau" | "Asia/Atyrau" | "Asia/Oral") { Some("KZ") }
+    else if matches!(t, "Europe/Istanbul" | "Asia/Istanbul") { Some("TR") }
+    else if t == "Europe/Helsinki" { Some("FI") }
+    else if t == "Europe/Stockholm" { Some("SE") }
+    else if t == "Europe/Zurich" { Some("CH") }
+    else if t == "Europe/Vienna" { Some("AT") }
+    else if matches!(t, "America/New_York" | "America/Chicago" | "America/Denver" | "America/Los_Angeles" | "America/Phoenix" | "America/Anchorage" | "Pacific/Honolulu") { Some("US") }
+    else { None }
+}
+pub fn timezone_mismatch(country: Option<&str>, tz: Option<&str>) -> Option<bool> {
+    let c = country?;
+    let expected = tz.and_then(timezone_country)?;
+    Some(!c.eq_ignore_ascii_case(expected))
+}
+pub fn is_known_hosting_org(org: &str) -> bool {
+    let lower = org.to_ascii_lowercase();
+    ["hetzner", "digitalocean", "ovh", "amazon", "aws", "google", "microsoft", "oracle",
+     "vultr", "linode", "akamai", "contabo", "aeza", "selectel", "scaleway", "choopa",
+     "m247", "datacamp", "cdn77", "leaseweb", "tzulo", "hostinger", "ionos", "kamatera",
+     "upcloud", "cherry servers", "servers.com", "melbikomas", "proton", "mullvad",
+     "nordvpn", "expressvpn", "surfshark", "cloudflare"]
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 fn open_db(path: Option<&Path>) -> Result<Option<Reader<Vec<u8>>>> {
     path.map(|p| Reader::open_readfile(p).with_context(|| format!("cannot read MMDB {}", p.display()))).transpose()
@@ -117,7 +159,16 @@ impl GeoDb {
         for (db, kind) in [(&country, "Country"), (&asn, "ASN"), (&anon, "Anonymous")] {
             if let Some(db) = db { anyhow::ensure!(db.metadata.database_type.contains(kind), "wrong MMDB type; expected {kind}"); }
         }
-        Ok(Self { country, asn, anon })
+        Ok(Self { country, asn, anon, tor_exits: HashSet::new() })
+    }
+    pub fn with_tor_exits(mut self, path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path).with_context(|| format!("cannot read Tor exit list {}", path.display()))?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() { self.tor_exits.insert(ip); }
+        }
+        Ok(self)
     }
     pub fn lookup(&self, ip: IpAddr, trusted_country: Option<&str>) -> Network {
         let local = self.country.as_ref().and_then(|r| r.lookup::<CountryRecord>(ip).ok()).and_then(|x| x.country?.iso_code).and_then(|x| country_code(&x));
@@ -127,7 +178,10 @@ impl GeoDb {
         let alternate_country = if country_conflict { edge.clone() } else { None };
         let (country, country_source) = if local.is_some() { (local, Some("maxmind".into())) }
         else if edge.is_some() { (edge, Some("cloudflare".into())) } else { (None, None) };
-        let asn = self.asn.as_ref().and_then(|r| r.lookup::<AsnRecord>(ip).ok()).and_then(|x| x.autonomous_system_number);
+        let asn_rec = self.asn.as_ref().and_then(|r| r.lookup::<AsnRecord>(ip).ok());
+        let asn = asn_rec.as_ref().and_then(|x| x.autonomous_system_number);
+        let asn_hosting = asn_rec.as_ref().and_then(|x| x.autonomous_system_organization.as_deref()).is_some_and(is_known_hosting_org);
+        let is_tor = self.tor_exits.contains(&ip);
         // Anonymous IP databases are sparse: AddressNotFound in a loaded DB means no listed match,
         // not proof that the network is residential or that no VPN exists.
         let (rep, reputation_known) = match self.anon.as_ref().map(|r| r.lookup::<AnonymousRecord>(ip)) {
@@ -135,8 +189,8 @@ impl GeoDb {
             Some(Err(maxminddb::MaxMindDBError::AddressNotFoundError(_))) => (AnonymousRecord::default(), true),
             _ => (AnonymousRecord::default(), false),
         };
-        Network { country, country_source, alternate_country, asn, hosting: rep.is_hosting_provider,
-            anonymous: rep.is_anonymous || rep.is_anonymous_vpn || rep.is_public_proxy || rep.is_residential_proxy || rep.is_tor_exit_node,
+        Network { country, country_source, alternate_country, asn, hosting: rep.is_hosting_provider || asn_hosting,
+            anonymous: rep.is_anonymous || rep.is_anonymous_vpn || rep.is_public_proxy || rep.is_residential_proxy || rep.is_tor_exit_node || is_tor,
             reputation_known, country_conflict }
     }
 }
@@ -162,4 +216,14 @@ impl GeoDb {
     }
     #[test] fn changed_country_optional_review() { let mut p=policy(Mode::Enforce); p.verify_country_change=true; let n=Network{asn:Some(123),..de()}; assert_eq!(p.apply_review(p.evaluate(&n,None),&n,true,false).effective,Decision::Verify); assert_eq!(p.apply_review(p.evaluate(&n,None),&n,true,true).effective,Decision::Allow); }
     #[test] fn conflict_review() { let n=Network {country_conflict:true,..de()}; assert_eq!(policy(Mode::Enforce).evaluate(&n,None).effective,Decision::Verify); }
+    #[test] fn hosting_org_and_timezone_mismatch() {
+        assert!(is_known_hosting_org("Hetzner Online GmbH"));
+        assert!(!is_known_hosting_org("Rostelecom PJSC"));
+        assert_eq!(timezone_mismatch(Some("DE"), Some("Europe/Moscow")), Some(true));
+        assert_eq!(timezone_mismatch(Some("RU"), Some("Europe/Moscow")), Some(false));
+        let r = ClientReport { version:"0.1".into(), os:"windows".into(), arch:"x86_64".into(), timezone:Some("Europe/Moscow".into()), locale:None, proxy_env_present:false, vpn_interface_hint:None };
+        let e = policy(Mode::Enforce).evaluate(&de(), Some(&r));
+        assert!(e.reasons.contains(&"client_timezone_mismatch_advisory".to_string()));
+        assert_eq!(e.effective, Decision::Allow);
+    }
 }

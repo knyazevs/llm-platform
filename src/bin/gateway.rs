@@ -217,7 +217,10 @@ fn load_geo(cfg: &Config) -> Result<GeoDb> {
     let country=optional("GEO_COUNTRY_DB").map(PathBuf::from);
     let asn=optional("GEO_ASN_DB").map(PathBuf::from);
     let anon=optional("GEO_ANONYMOUS_DB").map(PathBuf::from);
-    let geo=GeoDb::open(country.as_deref(),asn.as_deref(),anon.as_deref())?;
+    let mut geo=GeoDb::open(country.as_deref(),asn.as_deref(),anon.as_deref())?;
+    if let Some(tor_path)=optional("TOR_EXIT_LIST").map(PathBuf::from) {
+        geo=geo.with_tor_exits(&tor_path)?;
+    }
     anyhow::ensure!(cfg.policy.mode==Mode::Shadow || cfg.trust_cf || country.is_some(),"enforced policy requires country MMDB or trusted Cloudflare metadata");
     if cfg.policy.mode==Mode::Strict {anyhow::ensure!(anon.is_some(),"strict requires GEO_ANONYMOUS_DB");}
     Ok(geo)

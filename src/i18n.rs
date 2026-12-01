@@ -97,6 +97,9 @@ pub fn tr_reason(lang: Lang, reason: &str) -> String {
         (Lang::Ru, "country_changed") => "смена страны устройства".into(),
         (Lang::Ru, "scoped_review_approved") => "одобрено ручной проверкой".into(),
         (Lang::Ru, "client_proxy_env_advisory") => "переменные прокси на клиенте (уведомление)".into(),
+        (Lang::Ru, "client_vpn_interface_advisory") => "обнаружен VPN-интерфейс на клиенте".into(),
+        (Lang::Ru, "client_timezone_mismatch_advisory") => "таймзона клиента не совпадает со страной IP".into(),
+        (Lang::En, "client_timezone_mismatch_advisory") => "client timezone differs from IP country".into(),
         _ => reason.to_string(),
     }
 }
@@ -221,8 +224,18 @@ pub fn factor_info<'a>(lang: Lang, factor: &'a str) -> FactorInfo<'a> {
         },
         (Lang::Ru, "client_timezone") => FactorInfo {
             title: "Часовой пояс клиента",
-            what: "Системная IANA-таймзона (например, Europe/Moscow), если включена передача диагностики.",
-            impact: "Не используется для расчёта риска или блокировки.",
+            what: "Системная IANA-таймзона (например, Europe/Moscow).",
+            impact: "Используется для проверки несоответствия стране IP (client_timezone_mismatch).",
+        },
+        (Lang::Ru, "client_timezone_mismatch") => FactorInfo {
+            title: "Несоответствие таймзоны и страны IP",
+            what: "Сравнивает часовой пояс устройства со страной, определённой по IP-адресу (например, IP в NL, а таймзона Europe/Moscow).",
+            impact: "Консультативный сигнал: предупреждает о возможном использовании VPN/прокси, но сам по себе не блокирует доступ.",
+        },
+        (Lang::En, "client_timezone_mismatch") => FactorInfo {
+            title: "Timezone vs IP Country Mismatch",
+            what: "Compares the client's IANA timezone against the observed IP country.",
+            impact: "Advisory signal: flags potential VPN/proxy usage without blocking access on its own.",
         },
         (Lang::Ru, "client_locale") => FactorInfo {
             title: "Язык / локаль ОС",
