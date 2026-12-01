@@ -83,6 +83,27 @@ pub fn context_window(messages:&[Value], tools:Option<&Value>, budget:usize)->Re
     anyhow::bail!("current turn and tool schemas exceed context byte budget; use a smaller prompt/tool result or raise --context-bytes")
 }
 
+/// Replace large tool outputs from completed earlier turns with a compact placeholder to save tokens.
+pub fn compact_old_tool_outputs(messages: &[Value]) -> Vec<Value> {
+    let last_user = messages.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i < last_user && m["role"] == "tool" {
+                if let Some(s) = m["content"].as_str() {
+                    if s.len() > 1024 {
+                        let mut clone = m.clone();
+                        clone["content"] = serde_json::json!(format!("[old tool output omitted to save tokens; original bytes: {}]", s.len()));
+                        return clone;
+                    }
+                }
+            }
+            m.clone()
+        })
+        .collect()
+}
+
 #[cfg(test)] mod tests {
     use super::*; use serde_json::json;
     #[test] fn resume_scope_and_concurrent_save(){let t=tempfile::tempdir().unwrap();let h=History::open(&t.path().join("h.sqlite3")).unwrap();let sys=json!({"role":"system","content":"s"});let mut c=h.create("one","server","device","root","model",sys.clone()).unwrap();let mut stale=h.resume("one","server","device","root","model").unwrap();assert!(h.resume("one","other","device","root","model").is_err());let m=vec![sys,json!({"role":"user","content":"u"}),json!({"role":"assistant","content":"a"})];h.save(&mut c,&m).unwrap();assert!(h.save(&mut stale,&m).is_err());assert_eq!(h.resume("one","server","device","root","model").unwrap().messages,m);assert_eq!(h.list().unwrap().len(),1);h.delete("one").unwrap();assert!(h.resume("one","server","device","root","model").is_err());h.create("one","server","device","root","model",m[0].clone()).unwrap();assert!(h.save(&mut stale,&m).is_err());}
