@@ -17,6 +17,9 @@ pub const SCORE_CLIENT_TZ_MISMATCH:u8=15;
 pub const SCORE_CLIENT_LOCALE:u8=10;
 pub const SCORE_CLIENT_VPN:u8=15;
 pub const SCORE_CLIENT_PROXY:u8=10;
+pub const SCORE_IMPOSSIBLE_TRAVEL:u8=35;
+pub const SCORE_ASN_ROTATION:u8=20;
+pub const SCORE_SYNERGY_VPN:u8=15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +95,11 @@ impl Policy {
                 score = score.saturating_add(SCORE_CLIENT_VPN);
                 reasons.push("client_vpn_interface_advisory".into());
             }
+            let tz_mismatch = timezone_mismatch(net.country.as_deref(), r.timezone.as_deref()) == Some(true);
+            if net.hosting && (tz_mismatch || r.vpn_interface_hint == Some(true)) {
+                score = score.saturating_add(SCORE_SYNERGY_VPN);
+                reasons.push("hosting_vpn_synergy_advisory".into());
+            }
         }
         score = score.min(100);
         let decision = if blocked || not_allowed { Decision::Deny }
@@ -120,6 +128,20 @@ impl Policy {
             && (self.mode != Mode::Strict || net.reputation_known) {
             e.reasons.push("scoped_review_approved".into());
             e.decision = Decision::Allow;
+        }
+        e.effective = if self.mode == Mode::Shadow { Decision::Allow } else { e.decision };
+        e
+    }
+    pub fn apply_history(&self, mut e: Evaluation, impossible_travel: bool, asn_rotation: bool) -> Evaluation {
+        if impossible_travel {
+            e.reasons.push("impossible_travel".into());
+            e.score = e.score.saturating_add(SCORE_IMPOSSIBLE_TRAVEL).min(100);
+            if e.decision == Decision::Allow { e.decision = Decision::Verify; }
+        }
+        if asn_rotation {
+            e.reasons.push("asn_rotation_advisory".into());
+            e.score = e.score.saturating_add(SCORE_ASN_ROTATION).min(100);
+            if self.mode == Mode::Strict && e.decision == Decision::Allow { e.decision = Decision::Verify; }
         }
         e.effective = if self.mode == Mode::Shadow { Decision::Allow } else { e.decision };
         e
@@ -174,9 +196,44 @@ impl CidrNet {
     }
 }
 pub struct GeoDb {
-    country: Option<Reader<Vec<u8>>>, asn: Option<Reader<Vec<u8>>>, anon: Option<Reader<Vec<u8>>>,
+    country: Option<Reader<Vec<u8>>>,
+    secondary_country: Option<Reader<Vec<u8>>>,
+    asn: Option<Reader<Vec<u8>>>,
+    anon: Option<Reader<Vec<u8>>>,
     tor_exits: HashSet<IpAddr>,
     vpn_cidrs: Vec<CidrNet>,
+}
+pub fn country_coords(code: &str) -> Option<(f64, f64)> {
+    match code {
+        "RU" => Some((55.75, 37.62)), "DE" => Some((51.16, 10.45)), "NL" => Some((52.13, 5.29)),
+        "GB" => Some((55.38, -3.44)), "FR" => Some((46.23, 2.21)), "PL" => Some((51.92, 19.15)),
+        "UA" => Some((48.38, 31.17)), "BY" => Some((53.71, 27.95)), "KZ" => Some((48.02, 66.92)),
+        "TR" => Some((38.96, 35.24)), "FI" => Some((61.92, 25.75)), "SE" => Some((60.13, 18.64)),
+        "NO" => Some((60.47, 8.47)),  "DK" => Some((56.26, 9.50)),  "CH" => Some((46.82, 8.23)),
+        "AT" => Some((47.52, 14.55)), "BE" => Some((50.50, 4.47)),  "ES" => Some((40.46, -3.75)),
+        "IT" => Some((41.87, 12.57)), "PT" => Some((39.40, -8.22)), "CZ" => Some((49.82, 15.47)),
+        "US" => Some((37.09, -95.71)),"CA" => Some((56.13, -106.35)),"BR" => Some((-14.24, -51.93)),
+        "JP" => Some((36.20, 138.25)),"KR" => Some((35.91, 127.77)),"CN" => Some((35.86, 104.20)),
+        "SG" => Some((1.35, 103.82)), "IN" => Some((20.59, 78.96)), "AE" => Some((23.42, 53.85)),
+        "IL" => Some((31.05, 34.85)), "AU" => Some((-25.27, 133.78)),"GE" => Some((42.32, 43.36)),
+        "AM" => Some((40.07, 45.04)), "AZ" => Some((40.14, 47.58)), "UZ" => Some((41.38, 64.59)),
+        _ => None,
+    }
+}
+pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r = 6371.0;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlon = (lon2 - lon1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2) + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * r * a.sqrt().asin()
+}
+pub fn is_impossible_travel(prev_country: Option<&str>, prev_ts: Option<i64>, cur_country: Option<&str>, now_ts: i64) -> bool {
+    let (Some(pc), Some(pt), Some(cc)) = (prev_country, prev_ts, cur_country) else { return false; };
+    if pc == cc || now_ts <= pt { return false; }
+    let (Some((lat1, lon1)), Some((lat2, lon2))) = (country_coords(pc), country_coords(cc)) else { return false; };
+    let dist = haversine_km(lat1, lon1, lat2, lon2);
+    let hours = (now_ts - pt).max(1) as f64 / 3600.0;
+    dist > 500.0 && (dist / hours) > 900.0
 }
 pub fn timezone_country(tz: &str) -> Option<&'static str> {
     match tz.trim() {
@@ -282,11 +339,17 @@ pub fn country_code(s: &str) -> Option<String> {
 }
 impl GeoDb {
     pub fn open(country: Option<&Path>, asn: Option<&Path>, anon: Option<&Path>) -> Result<Self> {
-        let country = open_db(country)?; let asn = open_db(asn)?; let anon = open_db(anon)?;
-        for (db, kind) in [(&country, "Country"), (&asn, "ASN"), (&anon, "Anonymous")] {
+        Self::open_with_secondary(country, None, asn, anon)
+    }
+    pub fn open_with_secondary(country: Option<&Path>, secondary_country: Option<&Path>, asn: Option<&Path>, anon: Option<&Path>) -> Result<Self> {
+        let country = open_db(country)?;
+        let secondary_country = open_db(secondary_country)?;
+        let asn = open_db(asn)?;
+        let anon = open_db(anon)?;
+        for (db, kind) in [(&country, "Country"), (&secondary_country, "Country"), (&asn, "ASN"), (&anon, "Anonymous")] {
             if let Some(db) = db { anyhow::ensure!(db.metadata.database_type.contains(kind), "wrong MMDB type; expected {kind}"); }
         }
-        Ok(Self { country, asn, anon, tor_exits: HashSet::new(), vpn_cidrs: Vec::new() })
+        Ok(Self { country, secondary_country, asn, anon, tor_exits: HashSet::new(), vpn_cidrs: Vec::new() })
     }
     pub fn with_tor_exits(mut self, path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).with_context(|| format!("cannot read Tor exit list {}", path.display()))?;
@@ -308,12 +371,14 @@ impl GeoDb {
     }
     pub fn lookup(&self, ip: IpAddr, trusted_country: Option<&str>) -> Network {
         let local = self.country.as_ref().and_then(|r| r.lookup::<CountryRecord>(ip).ok()).and_then(|x| x.country?.iso_code).and_then(|x| country_code(&x));
+        let secondary = self.secondary_country.as_ref().and_then(|r| r.lookup::<CountryRecord>(ip).ok()).and_then(|x| x.country?.iso_code).and_then(|x| country_code(&x));
         let edge = trusted_country.and_then(country_code);
-        let country_conflict = local.as_ref().zip(edge.as_ref()).is_some_and(|(a,b)| a != b);
+        let alt_candidate = edge.clone().or(secondary);
+        let country_conflict = local.as_ref().zip(alt_candidate.as_ref()).is_some_and(|(a,b)| a != b);
         // Preserve both sources; the policy checks every configured blocked/allowed country.
-        let alternate_country = if country_conflict { edge.clone() } else { None };
+        let alternate_country = if country_conflict { alt_candidate.clone() } else { None };
         let (country, country_source) = if local.is_some() { (local, Some("maxmind".into())) }
-        else if edge.is_some() { (edge, Some("cloudflare".into())) } else { (None, None) };
+        else if alt_candidate.is_some() { (alt_candidate, Some(if edge.is_some() { "cloudflare" } else { "secondary_geoip" }.into())) } else { (None, None) };
         let asn_rec = self.asn.as_ref().and_then(|r| r.lookup::<AsnRecord>(ip).ok());
         let asn = asn_rec.as_ref().and_then(|x| x.autonomous_system_number);
         let asn_hosting = asn_rec.as_ref().and_then(|x| x.autonomous_system_organization.as_deref()).is_some_and(is_known_hosting_org);
@@ -366,5 +431,7 @@ impl GeoDb {
         assert!(c.contains("192.0.2.42".parse().unwrap()));
         assert!(!c.contains("192.0.3.1".parse().unwrap()));
         assert_eq!(timezone_country("Asia/Tokyo"), Some("JP"));
+        assert!(is_impossible_travel(Some("RU"), Some(1000), Some("US"), 1600));
+        assert!(!is_impossible_travel(Some("RU"), Some(1000), Some("DE"), 1000 + 86400));
     }
 }

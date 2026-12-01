@@ -89,10 +89,14 @@ fn country_changed(previous:Option<&str>, n:&Network)->bool {
 fn evaluate(a:&App,device:&str,stage:&str,n:&Network,r:Option<&ClientReport>,proxy_advisory:bool)->ApiResult<Evaluation>{
     let mut e=a.cfg.policy.evaluate(n,r); if proxy_advisory && !e.reasons.iter().any(|x|x=="client_proxy_env_advisory"){e.reasons.push("client_proxy_env_advisory".into());}
     let mut store=lock_store(a)?;
-    let previous=store.last_session_country(device)?;
-    let changed=matches!(stage,"challenge"|"session"|"chat"|"models") && country_changed(previous.as_deref(),n);
+    let prev_geo=store.last_session_geo(device)?;
+    let previous=prev_geo.as_ref().map(|(c,_)|c.as_str());
+    let changed=matches!(stage,"challenge"|"session"|"chat"|"models") && country_changed(previous,n);
+    let impossible_travel=stage!="enroll" && llm_platform::policy::is_impossible_travel(previous, prev_geo.as_ref().map(|(_,ts)|*ts), n.country.as_deref(), now());
+    let asn_rotation=stage!="enroll" && store.recent_distinct_asns(device, now()-86400)? >= 4;
     let approved=stage!="enroll" && store.has_review(device,n)?;
     e=a.cfg.policy.apply_review(e,n,changed,approved);
+    e=a.cfg.policy.apply_history(e,impossible_travel,asn_rotation);
     e=a.cfg.policy.apply_enrollment(e,n,stage=="enroll");
     store.event(device,stage,n,&e,changed,approved)?; Ok(e)
 }
@@ -152,9 +156,12 @@ async fn access(State(a):State<Shared>,ConnectInfo(peer):ConnectInfo<SocketAddr>
     let mut store=lock_store(&a)?;
     if !store.consume_access_nonce(&r.device_id,&nonce)? {return Err(auth_error())}
     let (_,revoked)=store.access_identity(&r.device_id)?.ok_or_else(auth_error)?;
-    let previous=store.last_session_country(&r.device_id)?;
+    let prev_geo=store.last_session_geo(&r.device_id)?;
+    let previous=prev_geo.as_ref().map(|(c,_)|c.as_str());
+    let impossible_travel=llm_platform::policy::is_impossible_travel(previous, prev_geo.as_ref().map(|(_,ts)|*ts), n.country.as_deref(), now());
+    let asn_rotation=store.recent_distinct_asns(&r.device_id, now()-86400)? >= 4;
     let approved=store.has_review(&r.device_id,&n)?;
-    let report=llm_platform::access::explain(&a.cfg.policy,&n,r.report.as_ref(),previous.as_deref(),approved,revoked,a.cfg.require_request_proof);
+    let report=llm_platform::access::explain_with_history(&a.cfg.policy,&n,r.report.as_ref(),previous,approved,revoked,a.cfg.require_request_proof,impossible_travel,asn_rotation);
     Ok(([(header::CACHE_CONTROL,"no-store"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],Json(report)).into_response())
 }
 async fn logout(State(a):State<Shared>,ConnectInfo(peer):ConnectInfo<SocketAddr>,uri:Uri,h:HeaderMap,body:Bytes)->ApiResult<StatusCode>{
@@ -215,9 +222,10 @@ async fn admin_analytics(State(a):State<Shared>,h:HeaderMap,Query(q):Query<Analy
 async fn dashboard(State(a):State<Shared>)->ApiResult<Response>{ if a.cfg.admin_token.is_none(){return Err(ApiError(StatusCode::NOT_FOUND,"not_found","Not found"))} Ok(([(header::CACHE_CONTROL,"no-store"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],Html(include_str!("../../deploy/dashboard.html"))).into_response()) }
 fn load_geo(cfg: &Config) -> Result<GeoDb> {
     let country=optional("GEO_COUNTRY_DB").map(PathBuf::from);
+    let secondary_country=optional("GEO_SECONDARY_COUNTRY_DB").map(PathBuf::from);
     let asn=optional("GEO_ASN_DB").map(PathBuf::from);
     let anon=optional("GEO_ANONYMOUS_DB").map(PathBuf::from);
-    let mut geo=GeoDb::open(country.as_deref(),asn.as_deref(),anon.as_deref())?;
+    let mut geo=GeoDb::open_with_secondary(country.as_deref(),secondary_country.as_deref(),asn.as_deref(),anon.as_deref())?;
     if let Some(tor_path)=optional("TOR_EXIT_LIST").map(PathBuf::from) {
         geo=geo.with_tor_exits(&tor_path)?;
     }

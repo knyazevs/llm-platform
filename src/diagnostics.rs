@@ -60,8 +60,18 @@ fn vpn_name_hint(name: &str) -> bool {
      "zerotier", "nordlynx", "mullvad", "proton"]
         .iter().any(|prefix| n.starts_with(*prefix) || n.contains(prefix))
 }
+fn vpn_ip_hint(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 100.64.0.0/10 (Tailscale / CGNAT tunnel) or 198.18.0.0/15 (Clash / sing-box fake-ip)
+            (o[0] == 100 && (64..=127).contains(&o[1])) || (o[0] == 198 && (18..=19).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
 fn vpn_interface_hint() -> Option<bool> {
-    if_addrs::get_if_addrs().ok().map(|ifs| ifs.iter().any(|i| vpn_name_hint(&i.name)))
+    if_addrs::get_if_addrs().ok().map(|ifs| ifs.iter().any(|i| vpn_name_hint(&i.name) || vpn_ip_hint(i.addr.ip())))
 }
 pub fn collect() -> Preview {
     let timezone = iana_time_zone::get_timezone().ok().and_then(safe_label);

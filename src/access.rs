@@ -1,10 +1,14 @@
 //! User-visible current policy explanation. No new scores or blocking rules.
-use crate::{policy::{Decision, Mode, Network, Policy, SCORE_COUNTRY_BLOCKED, SCORE_RULE_MATCH, SCORE_UNKNOWN, SCORE_CONFLICT, SCORE_ANONYMOUS, SCORE_HOSTING, SCORE_CHANGED, SCORE_CLIENT_TIMEZONE, SCORE_CLIENT_TZ_MISMATCH, SCORE_CLIENT_LOCALE, SCORE_CLIENT_VPN, SCORE_CLIENT_PROXY, locale_country, timezone_country, timezone_mismatch},protocol::{now,ClientReport}};
+use crate::{policy::{Decision, Mode, Network, Policy, SCORE_COUNTRY_BLOCKED, SCORE_RULE_MATCH, SCORE_UNKNOWN, SCORE_CONFLICT, SCORE_ANONYMOUS, SCORE_HOSTING, SCORE_CHANGED, SCORE_CLIENT_TIMEZONE, SCORE_CLIENT_TZ_MISMATCH, SCORE_CLIENT_LOCALE, SCORE_CLIENT_VPN, SCORE_CLIENT_PROXY, SCORE_IMPOSSIBLE_TRAVEL, SCORE_ASN_ROTATION, SCORE_SYNERGY_VPN, locale_country, timezone_country, timezone_mismatch},protocol::{now,ClientReport}};
 use serde_json::{json, Value};
 
 pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str>,approved:bool,revoked:bool,proof_required:bool)->Value {
+    explain_with_history(p, n, r, previous, approved, revoked, proof_required, false, false)
+}
+
+pub fn explain_with_history(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str>,approved:bool,revoked:bool,proof_required:bool,impossible_travel:bool,asn_rotation:bool)->Value {
     let changed=previous.zip(n.country.as_deref()).is_some_and(|(old,new)|old!=new);
-    let e=p.apply_review(p.evaluate(n,r),n,changed,approved);
+    let e=p.apply_history(p.apply_review(p.evaluate(n,r),n,changed,approved), impossible_travel, asn_rotation);
     let countries:Vec<&String>=[&n.country,&n.alternate_country].into_iter().flatten().collect();
     let blocked=countries.iter().any(|x|p.blocked.contains(*x));
     let outside_allowlist=!p.allowed.is_empty() && countries.iter().any(|x|!p.allowed.contains(*x));
@@ -23,6 +27,9 @@ pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str
         {"factor":"hosting_network","value":n.reputation_known.then_some(n.hosting),"note":"Known hosting listing; strict mode may require review."},
         {"factor":"previous_accepted_country","value":previous,"note":"Last allowed session in retained history, if any."},
         {"factor":"country_changed","value":previous.zip(n.country.as_deref()).map(|(old,new)|old!=new),"note":"Compared only when both countries are known."},
+        {"factor":"impossible_travel","value":impossible_travel,"note":"Country change faster than 900 km/h between sessions."},
+        {"factor":"asn_rotation","value":asn_rotation,"note":"4+ distinct ASNs observed for this device in the last 24h."},
+        {"factor":"hosting_vpn_synergy","value":n.hosting && (r.is_some_and(|x| x.vpn_interface_hint == Some(true) || timezone_mismatch(n.country.as_deref(), x.timezone.as_deref()) == Some(true))),"note":"Combined hosting ASN + client VPN/timezone mismatch."},
         {"factor":"verify_country_change","value":p.verify_country_change,"note":"Whether a detected change triggers review."},
         {"factor":"verify_anonymous","value":p.verify_anonymous,"note":"Whether anonymous network listing triggers review outside strict mode."},
         {"factor":"scoped_review_present","value":approved,"note":"A matching, valid manual review exists; does not override prohibited or unknown regions."},
@@ -53,6 +60,9 @@ pub fn explain(p:&Policy,n:&Network,r:Option<&ClientReport>,previous:Option<&str
                 "anonymous_network" if n.anonymous=>SCORE_ANONYMOUS,
                 "hosting_network" if n.hosting=>SCORE_HOSTING,
                 "country_changed" if changed=>SCORE_CHANGED,
+                "impossible_travel" if impossible_travel=>SCORE_IMPOSSIBLE_TRAVEL,
+                "asn_rotation" if asn_rotation=>SCORE_ASN_ROTATION,
+                "hosting_vpn_synergy" if n.hosting && (tz_mismatch || r.is_some_and(|x|x.vpn_interface_hint==Some(true)))=>SCORE_SYNERGY_VPN,
                 "client_timezone" if tz_restricted=>SCORE_CLIENT_TIMEZONE,
                 "client_timezone_mismatch" if tz_mismatch=>SCORE_CLIENT_TZ_MISMATCH,
                 "client_locale" if loc_restricted=>SCORE_CLIENT_LOCALE,

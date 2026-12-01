@@ -100,6 +100,12 @@ pub fn tr_reason(lang: Lang, reason: &str) -> String {
         (Lang::Ru, "client_vpn_interface_advisory") => "обнаружен VPN-интерфейс на клиенте".into(),
         (Lang::Ru, "client_timezone_mismatch_advisory") => "таймзона клиента не совпадает со страной IP".into(),
         (Lang::En, "client_timezone_mismatch_advisory") => "client timezone differs from IP country".into(),
+        (Lang::Ru, "impossible_travel") => "невозможное перемещение (смена страны быстрее 900 км/ч)".into(),
+        (Lang::En, "impossible_travel") => "impossible travel (>900 km/h between sessions)".into(),
+        (Lang::Ru, "asn_rotation_advisory") => "частая смена провайдеров/ASN за 24ч".into(),
+        (Lang::En, "asn_rotation_advisory") => "frequent ASN rotation in 24h".into(),
+        (Lang::Ru, "hosting_vpn_synergy_advisory") => "комбинация хостинга и признаков VPN/таймзоны".into(),
+        (Lang::En, "hosting_vpn_synergy_advisory") => "hosting ASN + client VPN/timezone mismatch".into(),
         _ => reason.to_string(),
     }
 }
@@ -185,7 +191,22 @@ pub fn factor_info<'a>(lang: Lang, factor: &'a str) -> FactorInfo<'a> {
         (Lang::Ru, "country_changed") => FactorInfo {
             title: "Смена страны устройства",
             what: "Показывает, отличается ли текущая страна от страны предыдущей успешной сессии.",
-            impact: "При смене страны добавляется риск-порог +40 (требует проверки, если включён VERIFY_COUNTRY_CHANGE).",
+            impact: "При смене страны добавляется +25 баллов (требует проверки, если включён VERIFY_COUNTRY_CHANGE).",
+        },
+        (Lang::Ru, "impossible_travel") => FactorInfo {
+            title: "Невозможная скорость перемещения",
+            what: "Проверяет расстояние между страной предыдущей сессии и текущей страной с учётом прошедшего времени (>900 км/ч при дистанции >500 км).",
+            impact: "Добавляет +35 баллов и переводит запрос в verify в режимах enforce/strict.",
+        },
+        (Lang::Ru, "asn_rotation") => FactorInfo {
+            title: "Ротация провайдеров (ASN) за 24ч",
+            what: "Фиксирует 4 и более разных ASN у одного устройства за последние 24 часа (признак переключения прокси/VPN).",
+            impact: "Добавляет +20 баллов; в режиме strict требует проверки (verify).",
+        },
+        (Lang::Ru, "hosting_vpn_synergy") => FactorInfo {
+            title: "Синергия: хостинг + VPN/таймзона",
+            what: "Срабатывает, когда IP принадлежит дата-центру/хостингу и одновременно на клиенте виден VPN-интерфейс или несовпадающий часовой пояс.",
+            impact: "Добавляет +15 бонусных баллов к риску как подтверждённая комбинация признаков VPN.",
         },
         (Lang::Ru, "verify_country_change") => FactorInfo {
             title: "Политика проверки смены страны",

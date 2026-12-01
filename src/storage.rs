@@ -93,6 +93,13 @@ impl Store {
     pub fn last_session_country(&self, device: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT country FROM events WHERE device=?1 AND stage='session' AND effective='allow' AND decision='allow' AND country IS NOT NULL ORDER BY id DESC LIMIT 1",[device],|r|r.get(0)).optional()?)
     }
+    pub fn last_session_geo(&self, device: &str) -> Result<Option<(String, i64)>> {
+        Ok(self.conn.query_row("SELECT country, ts FROM events WHERE device=?1 AND stage='session' AND effective='allow' AND decision='allow' AND country IS NOT NULL ORDER BY id DESC LIMIT 1",[device],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    }
+    pub fn recent_distinct_asns(&self, device: &str, since_ts: i64) -> Result<usize> {
+        let count: i64 = self.conn.query_row("SELECT COUNT(DISTINCT asn) FROM events WHERE device=?1 AND ts>=?2 AND asn IS NOT NULL",params![device,since_ts],|r|r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
     pub fn approve(&mut self, device:&str, country:&str, asn:u32, ttl:i64, note:&str) -> Result<i64> {
         anyhow::ensure!(crate::policy::country_code(country).as_deref()==Some(country) && asn>0 && (60..=604800).contains(&ttl),"invalid review scope or duration");
         anyhow::ensure!(!note.trim().is_empty() && note.len()<=300 && !note.chars().any(char::is_control),"review requires a short reason");
