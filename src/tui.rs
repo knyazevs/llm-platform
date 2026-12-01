@@ -11,7 +11,7 @@ use ratatui::{
     Terminal,
 };
 use serde_json::Value;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 
 const LIMIT: usize = 64 * 1024;
 
@@ -624,4 +624,215 @@ pub fn pick_model(models: &[String], current: Option<&str>, lang: Lang) -> Resul
             }
         }
     }
+}
+
+pub struct MenuState {
+    pub agent: bool,
+    pub plan: bool,
+    pub shell: bool,
+    pub git: bool,
+    pub approval: String,
+    pub model: String,
+}
+
+pub enum PromptInput {
+    Line(String),
+    Command(&'static str),
+    Eof,
+}
+
+fn toggle_label(on: bool, lang: Lang) -> &'static str {
+    match (lang, on) {
+        (Lang::Ru, true) => "[ВКЛ]",
+        (Lang::Ru, false) => "[ВЫКЛ]",
+        (Lang::En, true) => "[ON]",
+        (Lang::En, false) => "[OFF]",
+    }
+}
+
+pub fn command_menu(state: &mut MenuState, lang: Lang) -> Result<Option<&'static str>> {
+    ensure!(io::stdin().is_terminal() && io::stdout().is_terminal(), "TUI requires an interactive terminal");
+    let _guard = Restore;
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    term.hide_cursor()?;
+
+    let mut query = String::new();
+    let mut list_state = ListState::default();
+    list_state.select(Some(0));
+
+    loop {
+        let entries: Vec<(&'static str, String, bool)> = vec![
+            ("/agent", format!("{} — {}", toggle_label(state.agent, lang), if lang == Lang::Ru { "Режим агента (инструменты)" } else { "Agent mode (tools)" }), true),
+            ("/plan", format!("{} — {}", toggle_label(state.plan, lang), if lang == Lang::Ru { "Только чтение (plan)" } else { "Read-only (plan)" }), true),
+            ("/shell", format!("{} — {}", toggle_label(state.shell, lang), if lang == Lang::Ru { "Выполнение команд и скриптов" } else { "Shell & script execution" }), true),
+            ("/git", format!("{} — {}", toggle_label(state.git, lang), if lang == Lang::Ru { "Git-инструменты" } else { "Git tools" }), true),
+            ("/approval", format!("[{}] — {}", state.approval, if lang == Lang::Ru { "Режим подтверждения (ask / auto-read / auto)" } else { "Approval mode (ask / auto-read / auto)" }), true),
+            ("/models", format!("[{}] — {}", safe(&state.model), if lang == Lang::Ru { "Выбрать модель" } else { "Pick model" }), false),
+            ("/access", if lang == Lang::Ru { "Отчёт доступа и рисков".into() } else { "Access & risk report".into() }, false),
+            ("/status", if lang == Lang::Ru { "Текущий статус".into() } else { "Current status".into() }, false),
+            ("/permissions", if lang == Lang::Ru { "Права инструментов".into() } else { "Tool permissions".into() }, false),
+            ("/clear", if lang == Lang::Ru { "Очистить историю диалога".into() } else { "Clear conversation history".into() }, false),
+            ("/exit", if lang == Lang::Ru { "Выход".into() } else { "Exit".into() }, false),
+        ];
+
+        let q_lower = query.to_ascii_lowercase();
+        let filtered: Vec<&(&'static str, String, bool)> = entries
+            .iter()
+            .filter(|(cmd, desc, _)| q_lower.is_empty() || cmd.contains(&q_lower) || desc.to_ascii_lowercase().contains(&q_lower))
+            .collect();
+
+        if filtered.is_empty() {
+            list_state.select(None);
+        } else {
+            let sel = list_state.selected().unwrap_or(0).min(filtered.len() - 1);
+            list_state.select(Some(sel));
+        }
+
+        term.draw(|f| {
+            let areas = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Min(6),
+                Constraint::Length(2),
+            ])
+            .split(f.area());
+
+            let (title_search, title_list, footer) = match lang {
+                Lang::Ru => (
+                    format!(" Быстрые команды (фильтр: /{}) ", query),
+                    " Меню команд и переключателей ",
+                    "↑/↓: выбор | Space: переключить | Enter: применить/открыть | Esc: назад к вводу",
+                ),
+                Lang::En => (
+                    format!(" Quick Commands (filter: /{}) ", query),
+                    " Command & Toggle Menu ",
+                    "↑/↓: navigate | Space: toggle | Enter: apply/run | Esc: back to prompt",
+                ),
+            };
+
+            f.render_widget(
+                Paragraph::new(format!("/{query}")).block(Block::default().title(title_search).borders(Borders::ALL)),
+                areas[0],
+            );
+
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .map(|(cmd, desc, _)| ListItem::new(format!("{cmd:<12} {desc}")))
+                .collect();
+
+            let list = List::new(items)
+                .block(Block::default().title(title_list).borders(Borders::ALL))
+                .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                .highlight_symbol("▸ ");
+            f.render_stateful_widget(list, areas[1], &mut list_state);
+
+            f.render_widget(
+                Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
+                areas[2],
+            );
+        })?;
+
+        if let Event::Key(k) = event::read()? {
+            if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            match k.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                KeyCode::Down if !filtered.is_empty() => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some((i + 1).min(filtered.len() - 1)));
+                }
+                KeyCode::Up if !filtered.is_empty() => {
+                    let i = list_state.selected().unwrap_or(0);
+                    list_state.select(Some(i.saturating_sub(1)));
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(&&(cmd, _, is_toggle)) = list_state.selected().and_then(|i| filtered.get(i)) {
+                        match cmd {
+                            "/agent" => state.agent = !state.agent,
+                            "/plan" => state.plan = !state.plan,
+                            "/shell" => state.shell = !state.shell,
+                            "/git" => state.git = !state.git,
+                            "/approval" => {
+                                state.approval = match state.approval.as_str() {
+                                    "ask" => "auto-read".into(),
+                                    "auto-read" => "auto".into(),
+                                    _ => "ask".into(),
+                                };
+                            }
+                            _ => return Ok(Some(cmd)),
+                        }
+                        if k.code == KeyCode::Enter && !is_toggle {
+                            return Ok(Some(cmd));
+                        }
+                        if k.code == KeyCode::Enter && is_toggle {
+                            return Ok(None);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    if query.len() < 32 {
+                        query.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn read_prompt_or_slash(menu_state: &mut MenuState, lang: Lang) -> Result<PromptInput> {
+    print!("> ");
+    io::stdout().flush()?;
+    enable_raw_mode()?;
+    let mut line = String::new();
+    let res = loop {
+        if let Event::Key(k) = event::read()? {
+            if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    println!("^C");
+                    break PromptInput::Eof;
+                }
+                KeyCode::Char('d') if k.modifiers.contains(KeyModifiers::CONTROL) && line.is_empty() => {
+                    println!();
+                    break PromptInput::Eof;
+                }
+                KeyCode::Enter => {
+                    println!();
+                    break PromptInput::Line(line);
+                }
+                KeyCode::Backspace => {
+                    if line.pop().is_some() {
+                        print!("\x08 \x08");
+                        io::stdout().flush()?;
+                    }
+                }
+                KeyCode::Char('/') if line.is_empty() => {
+                    let _ = disable_raw_mode();
+                    println!("/");
+                    if let Some(cmd) = command_menu(menu_state, lang)? {
+                        break PromptInput::Command(cmd);
+                    } else {
+                        break PromptInput::Line(String::new());
+                    }
+                }
+                KeyCode::Char(c) if !c.is_control() && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    line.push(c);
+                    print!("{c}");
+                    io::stdout().flush()?;
+                }
+                _ => {}
+            }
+        }
+    };
+    let _ = disable_raw_mode();
+    Ok(res)
 }

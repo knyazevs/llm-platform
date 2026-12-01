@@ -210,11 +210,12 @@ async fn run(args:Args)->Result<()> {
 }
 async fn run_session(args:Args,client:&mut Client)->Result<()> {
     let _=client.token().await.context("If access is denied, run llm access for the current server explanation")?;let mut model=match args.model.or_else(||client.cfg.model.clone()){Some(m)=>m,None=>{let m=client.models().await?;default_model_from_list(&m).context("No models available; specify --model")?}};
-    let shell_enabled = !args.read_only && !args.no_shell;
     let mut approval = if args.yolo { cli_tools::ApprovalMode::Auto } else { args.approval.parse::<cli_tools::ApprovalMode>()? };
-    let workspace=cli_tools::Workspace::new(args.workspace,shell_enabled)?;
+    let mut workspace=cli_tools::Workspace::new(args.workspace,!args.read_only && !args.no_shell)?;
+    let mut git_enabled = args.git;
     let mut mcp=match &args.mcp_config {Some(p)=>Registry::load(p,&workspace.root,true).await?,None=>Registry::default()};
     let one_shot=args.prompt.is_some();let mut agent=args.agent&&!one_shot;let mut plan=args.read_only;
+    let lang = Lang::detect(args.lang.as_deref());
     if approval == cli_tools::ApprovalMode::Auto && agent {
         eprintln!("WARNING: --approval auto / --yolo enabled; tools and commands will run without confirmation.");
     }
@@ -227,31 +228,76 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
     let mut messages=conversation.as_mut().map(|c|std::mem::take(&mut c.messages)).unwrap_or_else(||vec![system]);
     let mut next=args.prompt;
     if let Some(c)=&conversation{eprintln!("Local session: {}; transcript includes prompts and approved tool outputs, stored unencrypted.",c.id);}
-    if !one_shot {println!("LLM Code | {}\nWorkspace: {}\nSession issued. /help for commands.",terminal_safe(&model),terminal_safe(&workspace.root.display().to_string()));}
+    if !one_shot {println!("LLM Code | {}\nWorkspace: {}\nSession issued. Type / for command menu or /help.",terminal_safe(&model),terminal_safe(&workspace.root.display().to_string()));}
     loop {
-        let prompt=match next.take(){Some(p)=>p,None=>match if args.tui {llm_platform::tui::compose(&model,&format!("agent={agent} | plan={plan} | MCP={}",mcp.len()))?} else {input("\n> ")?}{Some(p)=>p,None=>break}};
+        let prompt=match next.take(){
+            Some(p)=>p,
+            None=>{
+                if args.tui {
+                    match llm_platform::tui::compose(&model,&format!("agent={agent} | plan={plan} | shell={} | approval={}",workspace.shell,approval.as_str()))? {Some(p)=>p,None=>break}
+                } else if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                    let mut ms = llm_platform::tui::MenuState {
+                        agent, plan, shell: workspace.shell, git: git_enabled,
+                        approval: approval.as_str().into(), model: model.clone(),
+                    };
+                    let res = llm_platform::tui::read_prompt_or_slash(&mut ms, lang)?;
+                    agent = ms.agent;
+                    plan = if args.read_only { true } else { ms.plan };
+                    workspace.shell = !args.read_only && ms.shell;
+                    git_enabled = ms.git;
+                    if let Ok(a) = ms.approval.parse() { approval = a; }
+                    match res {
+                        llm_platform::tui::PromptInput::Line(p) => p,
+                        llm_platform::tui::PromptInput::Command(c) => c.to_string(),
+                        llm_platform::tui::PromptInput::Eof => break,
+                    }
+                } else {
+                    match input("\n> ")? {Some(p)=>p,None=>break}
+                }
+            }
+        };
         if !one_shot { match prompt.as_str(){
             "/exit"|"/quit"=>break,
-            "/help"=>{println!("/exit /clear /status /access /models /approval <ask|auto-read|auto> /context /permissions /plan /agent /chat /mcp.");continue},
+            "/menu"=>{
+                let mut ms = llm_platform::tui::MenuState {
+                    agent, plan, shell: workspace.shell, git: git_enabled,
+                    approval: approval.as_str().into(), model: model.clone(),
+                };
+                if let Some(cmd) = llm_platform::tui::command_menu(&mut ms, lang)? {
+                    next = Some(cmd.to_string());
+                }
+                agent = ms.agent;
+                plan = if args.read_only { true } else { ms.plan };
+                workspace.shell = !args.read_only && ms.shell;
+                git_enabled = ms.git;
+                if let Ok(a) = ms.approval.parse() { approval = a; }
+                continue
+            }
+            "/help"=>{println!("/menu /agent [on|off] /plan [on|off] /shell [on|off] /git [on|off] /approval <ask|auto-read|auto> /models /access /status /permissions /clear /exit");continue},
             "/clear"=>{if let (Some(h),Some(c))=(&store,&mut conversation){h.save(c,&messages[..1])?;}messages.truncate(1);continue},
-            "/status"=>{println!("Model: {}; agent: {agent}; plan: {plan}; approval: {}; saved: {}",terminal_safe(&model),approval.as_str(),conversation.is_some());continue},
+            "/status"=>{println!("Model: {}; agent: {agent}; plan: {plan}; shell: {}; git: {git_enabled}; approval: {}; saved: {}",terminal_safe(&model),workspace.shell,approval.as_str(),conversation.is_some());continue},
             "/models"=>{match client.models().await {
                 Ok(v)=>{
                     let ids:Vec<String>=v["data"].as_array().map(|a|a.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-                    if let Ok(Some(picked))=llm_platform::tui::pick_model(&ids, Some(&model), Lang::detect(args.lang.as_deref())) {
+                    if let Ok(Some(picked))=llm_platform::tui::pick_model(&ids, Some(&model), lang) {
                         model = picked;
                         println!("Switched model: {}", terminal_safe(&model));
                     }
                 }
                 Err(e)=>eprintln!("{}",terminal_safe(&format!("Models unavailable: {e:#}")))
             }continue},
-            "/access"=>{match client.access().await.and_then(|v|display_access(&v,false,false,Lang::detect(args.lang.as_deref()))){Ok(())=>{},Err(e)=>eprintln!("{}",terminal_safe(&format!("Access report unavailable: {e:#}")))}continue},
+            "/access"=>{match client.access().await.and_then(|v|display_access(&v,false,false,lang)){Ok(())=>{},Err(e)=>eprintln!("{}",terminal_safe(&format!("Access report unavailable: {e:#}")))}continue},
             "/context"=>{println!("Full transcript: {} messages, {} JSON bytes. Request budget: {} bytes (not tokens).",messages.len(),serde_json::to_vec(&messages)?.len(),args.context_bytes);continue},
-            "/permissions"=>{println!("Approval mode: {}; read: {}; write: {}; shell/run_script: {}; Git: {}; MCP: {}.",approval.as_str(),if approval==cli_tools::ApprovalMode::Ask{"ask"}else{"auto"},if plan||!agent{"disabled"}else if approval==cli_tools::ApprovalMode::Auto{"auto"}else{"ask"},if plan||!agent||!shell_enabled{"disabled"}else if approval==cli_tools::ApprovalMode::Auto{"auto"}else{"ask"},if agent&&args.git{"enabled"}else{"disabled"},if agent&&!plan&&mcp.len()>0{"enabled"}else{"disabled"});continue},
+            "/permissions"=>{println!("Approval: {}; agent: {agent}; plan: {plan}; shell/run_script: {}; git: {git_enabled}; MCP: {}.",approval.as_str(),workspace.shell,if agent&&!plan&&mcp.len()>0{"enabled"}else{"disabled"});continue},
             "/mcp"=>{println!("{}",serde_json::to_string_pretty(&mcp.definitions().collect::<Vec<_>>())?);continue},
-            "/plan"=>{plan=true;agent=true;println!("Plan mode: read-only tools");continue},
-            "/agent"=>{plan=args.read_only;agent=true;println!("Agent mode: approval={}",approval.as_str());continue},
-            "/chat"=>{agent=false;plan=args.read_only;continue},
+            "/plan"|"/plan on"=>{plan=true;agent=true;println!("Plan mode: on (read-only tools)");continue},
+            "/plan off"=>{plan=args.read_only;println!("Plan mode: {plan}");continue},
+            "/agent"|"/agent on"=>{plan=args.read_only;agent=true;println!("Agent mode: on (approval={})",approval.as_str());continue},
+            "/agent off"|"/chat"=>{agent=false;plan=args.read_only;println!("Agent mode: off (chat only)");continue},
+            "/shell on"=>{workspace.shell=!args.read_only;println!("Shell/scripts: {}",workspace.shell);continue},
+            "/shell off"=>{workspace.shell=false;println!("Shell/scripts: false");continue},
+            "/git on"=>{git_enabled=true;println!("Git tools: true");continue},
+            "/git off"=>{git_enabled=false;println!("Git tools: false");continue},
             s if s.starts_with("/approval")=>{
                 let arg = s.strip_prefix("/approval").unwrap_or("").trim();
                 if arg.is_empty() {
@@ -269,7 +315,7 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
         let history_start=messages.len();messages.push(json!({"role":"user","content":prompt}));
         let result:Result<()>=async {
             for step in 0..8 {
-                let defs=agent.then(||{let mut d=cli_tools::definitions(plan,shell_enabled,args.git);if !plan{if let Some(a)=d.as_array_mut(){a.extend(mcp.definitions());}}d});
+                let defs=agent.then(||{let mut d=cli_tools::definitions(plan,workspace.shell,git_enabled);if !plan{if let Some(a)=d.as_array_mut(){a.extend(mcp.definitions());}}d});
                 let compacted=compact_old_tool_outputs(&messages);
                 let (selected,dropped)=context_window(&compacted,defs.as_ref(),args.context_bytes as usize)?;
                 if dropped>0{eprintln!("Context: omitted {dropped} older complete turn(s) from request; local transcript unchanged.");}
@@ -281,7 +327,7 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
                 anyhow::ensure!(calls.len()<=32,"too many tool calls");
                 for call in &calls {let id=call.get("id").and_then(Value::as_str).filter(|s|!s.is_empty()).context("tool id missing")?;anyhow::ensure!(ids.insert(id),"duplicate tool id");call.pointer("/function/name").and_then(Value::as_str).context("tool name missing")?;call.pointer("/function/arguments").and_then(Value::as_str).context("tool arguments missing")?;}
                 for call in calls {let id=call["id"].as_str().unwrap();let name=call.pointer("/function/name").and_then(Value::as_str).unwrap();let raw=call.pointer("/function/arguments").and_then(Value::as_str).unwrap();
-                    let output=if step==7{"Tool round limit reached; no further tools executed".into()}else if name.starts_with("mcp_"){mcp.execute(name,raw,plan).await.unwrap_or_else(|e|format!("Tool error: {e:#}"))}else{workspace.approve_and_execute(name,raw,plan,args.git,&mut approval).await.unwrap_or_else(|e|format!("Tool error: {e:#}"))};messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));}
+                    let output=if step==7{"Tool round limit reached; no further tools executed".into()}else if name.starts_with("mcp_"){mcp.execute(name,raw,plan).await.unwrap_or_else(|e|format!("Tool error: {e:#}"))}else{workspace.approve_and_execute(name,raw,plan,git_enabled,&mut approval).await.unwrap_or_else(|e|format!("Tool error: {e:#}"))};messages.push(json!({"role":"tool","tool_call_id":id,"content":output}));}
                 if step==7{println!("Tool round limit reached.");messages.push(json!({"role":"assistant","content":"Tool round limit reached."}));}
             }Ok(())
         }.await;

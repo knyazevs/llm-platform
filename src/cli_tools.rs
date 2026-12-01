@@ -23,7 +23,7 @@ impl ApprovalMode {
         match self { Self::Ask => "ask", Self::AutoRead => "auto-read", Self::Auto => "auto" }
     }
 }
-pub struct Workspace {pub root:PathBuf,shell:bool}
+pub struct Workspace {pub root:PathBuf,pub shell:bool}
 fn protected(name:&str)->bool {let n=name.to_ascii_lowercase();n==".git"||n==".env"||n.starts_with(".env.")||n==".ssh"||n==".aws"||n==".gnupg"||n=="identity.json"||n=="credentials"||n=="node_modules"||n=="target"||n.ends_with(".pem")||n.ends_with(".key")||n.ends_with(".pfx")||n.ends_with(".sqlite3")||n.ends_with(".sqlite3-wal")||n.ends_with(".sqlite3-shm")}
 fn clip(s:&str,max:usize)->String{let mut i=s.len().min(max);while !s.is_char_boundary(i){i-=1}if i<s.len(){format!("{}\n[truncated]",&s[..i])}else{s.into()}}
 fn spec(name:&str,desc:&str,props:Value,required:&[&str])->Value{json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}})}
