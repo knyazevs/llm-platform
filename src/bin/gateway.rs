@@ -15,7 +15,7 @@ fn var(key: &str, default: &str) -> String { env::var(key).unwrap_or_else(|_|def
 fn optional(key: &str) -> Option<String> { env::var(key).ok().filter(|s|!s.trim().is_empty()) }
 fn flag(key: &str, default: bool) -> Result<bool> { match optional(key) { None=>Ok(default),Some(s)=>match s.as_str(){"true"|"1"=>Ok(true),"false"|"0"=>Ok(false),_=>anyhow::bail!("invalid bool: {key}")} } }
 fn number(key: &str, default: u64, min:u64,max:u64) -> Result<u64> { let v=var(key,&default.to_string()).parse::<u64>().with_context(||format!("invalid {key}"))?; anyhow::ensure!((min..=max).contains(&v),"{key} outside allowed range"); Ok(v) }
-struct Config { require_request_proof: bool, bind: SocketAddr, upstream: String, upstream_token: Option<String>, trust_cf: bool, trust_proxy_headers: bool, policy: Policy, admin_token: Option<String>, session_ttl: i64, retention: i64, auth_rpm: u32, chat_rpm: u32, concurrency: usize, max_tokens:u64, model:Option<String> }
+struct Config { require_request_proof: bool, bind: SocketAddr, upstream: String, upstream_token: Option<String>, trust_cf: bool, trust_proxy_headers: bool, server_country: Option<String>, policy: Policy, admin_token: Option<String>, session_ttl: i64, retention: i64, auth_rpm: u32, chat_rpm: u32, concurrency: usize, max_tokens:u64, model:Option<String> }
 fn parse_upstream_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let u = url::Url::parse(trimmed)?;
@@ -47,7 +47,8 @@ impl Config {
         let upstream_token = optional("UPSTREAM_TOKEN").or_else(|| optional("LM_STUDIO_TOKEN"));
         let countries=|key:&str, default:&str| -> Result<std::collections::HashSet<String>> { var(key,default).split(',').filter(|s|!s.trim().is_empty()).map(|s|llm_platform::policy::country_code(s).context("invalid country code")).collect() };
         let admin_token=optional("ADMIN_TOKEN"); if let Some(t)=&admin_token { anyhow::ensure!(t.len()>=32,"ADMIN_TOKEN must have at least 32 characters"); }
-        Ok(Self {require_request_proof:flag("REQUIRE_REQUEST_PROOF",true)?,bind,upstream,upstream_token,trust_cf:flag("TRUST_CLOUDFLARE",false)?,trust_proxy_headers:flag("TRUST_PROXY_HEADERS",false)?,policy:Policy{mode:var("POLICY_MODE","shadow").parse::<Mode>()?,blocked:countries("BLOCKED_COUNTRIES","RU")?,allowed:countries("ALLOWED_COUNTRIES","")?,verify_anonymous:flag("VERIFY_ANONYMOUS",true)?,verify_country_change:flag("VERIFY_COUNTRY_CHANGE",false)?},admin_token,session_ttl:number("SESSION_TTL_SECONDS",900,60,3600)? as i64,retention:number("EVENT_RETENTION_DAYS",14,1,365)? as i64,auth_rpm:number("AUTH_RPM",30,1,1000)? as u32,chat_rpm:number("CHAT_RPM",30,1,1000)? as u32,concurrency:number("MAX_CONCURRENT",2,1,128)? as usize,max_tokens:number("MAX_OUTPUT_TOKENS",4096,1,131072)?,model:optional("ALLOWED_MODEL") })
+        let server_country = optional("SERVER_COUNTRY").map(|s| llm_platform::policy::country_code(&s).context("invalid SERVER_COUNTRY")).transpose()?;
+        Ok(Self {require_request_proof:flag("REQUIRE_REQUEST_PROOF",true)?,bind,upstream,upstream_token,trust_cf:flag("TRUST_CLOUDFLARE",false)?,trust_proxy_headers:flag("TRUST_PROXY_HEADERS",false)?,server_country,policy:Policy{mode:var("POLICY_MODE","shadow").parse::<Mode>()?,blocked:countries("BLOCKED_COUNTRIES","RU")?,allowed:countries("ALLOWED_COUNTRIES","")?,verify_anonymous:flag("VERIFY_ANONYMOUS",true)?,verify_country_change:flag("VERIFY_COUNTRY_CHANGE",false)?},admin_token,session_ttl:number("SESSION_TTL_SECONDS",900,60,3600)? as i64,retention:number("EVENT_RETENTION_DAYS",14,1,365)? as i64,auth_rpm:number("AUTH_RPM",30,1,1000)? as u32,chat_rpm:number("CHAT_RPM",30,1,1000)? as u32,concurrency:number("MAX_CONCURRENT",2,1,128)? as usize,max_tokens:number("MAX_OUTPUT_TOKENS",4096,1,131072)?,model:optional("ALLOWED_MODEL") })
     }
 }
 #[derive(Default)] struct Rate { entries: HashMap<String,(Instant,u32)> }
@@ -161,7 +162,7 @@ async fn access(State(a):State<Shared>,ConnectInfo(peer):ConnectInfo<SocketAddr>
     let impossible_travel=llm_platform::policy::is_impossible_travel(previous, prev_geo.as_ref().map(|(_,ts)|*ts), n.country.as_deref(), now());
     let asn_rotation=store.recent_distinct_asns(&r.device_id, now()-86400)? >= 4;
     let approved=store.has_review(&r.device_id,&n)?;
-    let report=llm_platform::access::explain_with_history(&a.cfg.policy,&n,r.report.as_ref(),previous,approved,revoked,a.cfg.require_request_proof,impossible_travel,asn_rotation);
+    let report=llm_platform::access::explain_full(&a.cfg.policy,&n,r.report.as_ref(),previous,approved,revoked,a.cfg.require_request_proof,impossible_travel,asn_rotation,a.cfg.server_country.as_deref(),r.rtt_ms);
     Ok(([(header::CACHE_CONTROL,"no-store"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],Json(report)).into_response())
 }
 async fn logout(State(a):State<Shared>,ConnectInfo(peer):ConnectInfo<SocketAddr>,uri:Uri,h:HeaderMap,body:Bytes)->ApiResult<StatusCode>{

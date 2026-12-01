@@ -29,7 +29,7 @@ struct Args {
 }
 #[derive(Subcommand)] enum Command {
     Login { #[arg(long)] server:String, #[arg(long)] code:Option<String>, #[arg(long)] model:Option<String>, #[arg(long)] share_diagnostics:bool, #[arg(long)] insecure_file_key:bool },
-    Logout, MigrateKey, Status, Access { #[arg(long)] json:bool, #[arg(long,conflicts_with="json")] plain:bool }, Doctor, Diagnostics, Models, Sessions, DeleteSession { id:String },
+    Logout, MigrateKey, Status, Access { #[arg(long)] json:bool, #[arg(long,conflicts_with="json")] plain:bool }, Doctor, Diagnostics, Models { #[arg(long)] json:bool }, Sessions, DeleteSession { id:String },
     McpList { #[arg(long)] config:PathBuf },
 }
 #[derive(Serialize,Deserialize)] struct Config { server:String, device_id:String, #[serde(default,skip_serializing_if="Option::is_none")] secret_key:Option<String>, #[serde(default)] insecure_file_key:bool, model:Option<String>, share_diagnostics:bool }
@@ -102,8 +102,16 @@ impl Client {
         for (name,value) in proof {r=r.header(name,value);}
         if !body.is_empty(){r=r.header("content-type","application/json").body(body);}r
     }
+    async fn measure_rtt(&self)->Option<u64> {
+        let url = format!("{}/health", self.cfg.server);
+        let _ = self.http.get(&url).send().await.ok()?.error_for_status().ok()?;
+        let t0 = std::time::Instant::now();
+        let _ = self.http.get(&url).send().await.ok()?.error_for_status().ok()?;
+        Some(t0.elapsed().as_millis() as u64)
+    }
     async fn access(&self)->Result<Value>{
-        let body=serde_json::to_vec(&AccessRequest{device_id:self.cfg.device_id.clone(),report:Some(diagnostics())})?;
+        let rtt_ms = self.measure_rtt().await;
+        let body=serde_json::to_vec(&AccessRequest{device_id:self.cfg.device_id.clone(),report:Some(diagnostics()),rtt_ms})?;
         let path="/auth/access";
         let proof=llm_platform::request_auth::sign(&self.key,&self.cfg.device_id,"POST",path,&body);
         let mut req=self.http.post(format!("{}{path}",self.cfg.server)).header("content-type","application/json").body(body);
@@ -171,7 +179,7 @@ async fn run(args:Args)->Result<()> {
     result
 }
 async fn run_session(args:Args,client:&mut Client)->Result<()> {
-    let _=client.token().await.context("If access is denied, run llm access for the current server explanation")?;let model=match args.model.or_else(||client.cfg.model.clone()){Some(m)=>m,None=>{let m=client.models().await?;m.pointer("/data/0/id").and_then(Value::as_str).context("No models. Load one in LM Studio or specify --model")?.to_string()}};
+    let _=client.token().await.context("If access is denied, run llm access for the current server explanation")?;let mut model=match args.model.or_else(||client.cfg.model.clone()){Some(m)=>m,None=>{let m=client.models().await?;m.pointer("/data/0/id").and_then(Value::as_str).context("No models. Load one in LM Studio or specify --model")?.to_string()}};
     let workspace=cli_tools::Workspace::new(args.workspace,args.shell)?;
     let mut mcp=match &args.mcp_config {Some(p)=>Registry::load(p,&workspace.root,true).await?,None=>Registry::default()};
     let one_shot=args.prompt.is_some();let mut agent=args.agent&&!one_shot;let mut plan=args.read_only;
@@ -189,9 +197,19 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
         let prompt=match next.take(){Some(p)=>p,None=>match if args.tui {llm_platform::tui::compose(&model,&format!("agent={agent} | plan={plan} | MCP={}",mcp.len()))?} else {input("\n> ")?}{Some(p)=>p,None=>break}};
         if !one_shot { match prompt.as_str(){
             "/exit"|"/quit"=>break,
-            "/help"=>{println!("/exit /clear /status /access /context /permissions /plan /agent /chat /mcp. Every tool requires explicit confirmation.");continue},
+            "/help"=>{println!("/exit /clear /status /access /models /context /permissions /plan /agent /chat /mcp. Every tool requires explicit confirmation.");continue},
             "/clear"=>{if let (Some(h),Some(c))=(&store,&mut conversation){h.save(c,&messages[..1])?;}messages.truncate(1);continue},
             "/status"=>{println!("Model: {}; agent: {agent}; plan: {plan}; saved: {}",terminal_safe(&model),conversation.is_some());continue},
+            "/models"=>{match client.models().await {
+                Ok(v)=>{
+                    let ids:Vec<String>=v["data"].as_array().map(|a|a.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                    if let Ok(Some(picked))=llm_platform::tui::pick_model(&ids, Some(&model), Lang::detect(args.lang.as_deref())) {
+                        model = picked;
+                        println!("Switched model: {}", terminal_safe(&model));
+                    }
+                }
+                Err(e)=>eprintln!("{}",terminal_safe(&format!("Models unavailable: {e:#}")))
+            }continue},
             "/access"=>{match client.access().await.and_then(|v|display_access(&v,false,false,Lang::detect(args.lang.as_deref()))){Ok(())=>{},Err(e)=>eprintln!("{}",terminal_safe(&format!("Access report unavailable: {e:#}")))}continue},
             "/context"=>{println!("Full transcript: {} messages, {} JSON bytes. Request budget: {} bytes (not tokens).",messages.len(),serde_json::to_vec(&messages)?.len(),args.context_bytes);continue},
             "/permissions"=>{println!("Read: ask; write: {}; shell: {}; Git: {}; all enabled tools require confirmation. MCP: {}.",if plan||!agent{"disabled"}else{"ask"},if plan||!agent||!args.shell{"disabled"}else{"ask"},if agent&&args.git{"ask"}else{"disabled"},if agent&&!plan&&mcp.len()>0{"ask"}else{"disabled"});continue},
@@ -232,7 +250,24 @@ async fn run_session(args:Args,client:&mut Client)->Result<()> {
         Some(Command::Access{json,plain})=>{let c=Client::new(load()?)?;let v=c.access().await?;display_access(&v,json,plain,lang)},
         Some(Command::Diagnostics)=>{println!("{}",serde_json::to_string_pretty(&llm_platform::diagnostics::collect())?);Ok(())},
         Some(Command::Doctor)=>{let mut c=Client::new(load()?)?;let r=c.http.get(format!("{}/health",c.cfg.server)).send().await?;checked(r).await?;println!("Gateway: reachable");c.token().await?;println!("Session issued (regional policy may be in shadow mode)");c.close().await;Ok(())},
-        Some(Command::Models)=>{let mut c=Client::new(load()?)?;let result=c.models().await;c.close().await;println!("{}",serde_json::to_string_pretty(&result?)?);Ok(())},
+        Some(Command::Models{json})=>{
+            let mut c=Client::new(load()?)?;
+            let result=c.models().await;
+            c.close().await;
+            let v=result?;
+            if !json && io::stdin().is_terminal() && io::stdout().is_terminal() {
+                let ids:Vec<String>=v["data"].as_array().map(|a|a.iter().filter_map(|m|m["id"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+                if let Some(picked)=llm_platform::tui::pick_model(&ids, load()?.model.as_deref(), lang)? {
+                    let mut cfg=load()?;
+                    cfg.model=Some(picked.clone());
+                    save(&cfg)?;
+                    println!("Default model saved: {}", terminal_safe(&picked));
+                }
+            } else {
+                println!("{}",serde_json::to_string_pretty(&v)?);
+            }
+            Ok(())
+        },
         Some(Command::McpList{config})=>{let mcp=Registry::load(&config,&env::current_dir()?,false).await?;println!("{}",serde_json::to_string_pretty(&mcp.definitions().collect::<Vec<_>>())?);Ok(())},
         Some(Command::Sessions)=>{println!("{}",serde_json::to_string_pretty(&history()?.list()?)?);Ok(())},
         Some(Command::DeleteSession{id})=>{history()?.delete(&id)?;println!("Local session deleted (not secure erasure).");Ok(())},

@@ -70,8 +70,26 @@ fn vpn_ip_hint(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(_) => false,
     }
 }
+#[cfg(target_os = "linux")]
+fn default_route_vpn_hint() -> bool {
+    std::fs::read_to_string("/proc/net/route")
+        .ok()
+        .is_some_and(|s| {
+            s.lines().skip(1).any(|line| {
+                let mut cols = line.split_whitespace();
+                let iface = cols.next().unwrap_or("");
+                let dest = cols.next().unwrap_or("");
+                dest == "00000000" && vpn_name_hint(iface)
+            })
+        })
+}
+#[cfg(not(target_os = "linux"))]
+fn default_route_vpn_hint() -> bool { false }
+
 fn vpn_interface_hint() -> Option<bool> {
-    if_addrs::get_if_addrs().ok().map(|ifs| ifs.iter().any(|i| vpn_name_hint(&i.name) || vpn_ip_hint(i.addr.ip())))
+    if_addrs::get_if_addrs()
+        .ok()
+        .map(|ifs| ifs.iter().any(|i| vpn_name_hint(&i.name) || vpn_ip_hint(i.addr.ip())) || default_route_vpn_hint())
 }
 pub fn collect() -> Preview {
     let timezone = iana_time_zone::get_timezone().ok().and_then(safe_label);

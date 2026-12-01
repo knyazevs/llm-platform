@@ -60,7 +60,12 @@ pub struct Proof {
 /// A diagnostic request, signed with the registered key, not a session token.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AccessRequest { pub device_id: String, pub report: Option<ClientReport> }
+pub struct AccessRequest {
+    pub device_id: String,
+    pub report: Option<ClientReport>,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session { pub token: String, pub expires_at: i64 }
 fn proof_bytes(device: &str, nonce: &str, report: &str) -> Vec<u8> {

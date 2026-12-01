@@ -106,6 +106,8 @@ pub fn tr_reason(lang: Lang, reason: &str) -> String {
         (Lang::En, "asn_rotation_advisory") => "frequent ASN rotation in 24h".into(),
         (Lang::Ru, "hosting_vpn_synergy_advisory") => "комбинация хостинга и признаков VPN/таймзоны".into(),
         (Lang::En, "hosting_vpn_synergy_advisory") => "hosting ASN + client VPN/timezone mismatch".into(),
+        (Lang::Ru, "rtt_distance_anomaly_advisory") => "аномально низкий RTT для страны IP (физика сети)".into(),
+        (Lang::En, "rtt_distance_anomaly_advisory") => "physically impossible RTT for IP country".into(),
         _ => reason.to_string(),
     }
 }
@@ -207,6 +209,16 @@ pub fn factor_info<'a>(lang: Lang, factor: &'a str) -> FactorInfo<'a> {
             title: "Синергия: хостинг + VPN/таймзона",
             what: "Срабатывает, когда IP принадлежит дата-центру/хостингу и одновременно на клиенте виден VPN-интерфейс или несовпадающий часовой пояс.",
             impact: "Добавляет +15 бонусных баллов к риску как подтверждённая комбинация признаков VPN.",
+        },
+        (Lang::Ru, "rtt_distance_anomaly") => FactorInfo {
+            title: "Физика сети: аномальный RTT",
+            what: "Сравнивает реальный пинг (RTT) до сервера с минимально возможным временем прохождения света в оптоволокне до страны IP.",
+            impact: "Если клиент по IP «за океаном» (>3000 км), а задержка физически слишком мала — добавляет +30 баллов.",
+        },
+        (Lang::En, "rtt_distance_anomaly") => FactorInfo {
+            title: "Network Physics: RTT Anomaly",
+            what: "Compares measured client-to-server RTT against the speed-of-light fiber minimum for the IP country.",
+            impact: "Adds +30 points when RTT is physically faster than fiber distance (>3000 km) allows.",
         },
         (Lang::Ru, "verify_country_change") => FactorInfo {
             title: "Политика проверки смены страны",

@@ -505,3 +505,123 @@ pub fn show_access(v: &Value, mut lang: Lang) -> Result<()> {
         }
     }
 }
+
+pub fn pick_model(models: &[String], current: Option<&str>, lang: Lang) -> Result<Option<String>> {
+    ensure!(io::stdin().is_terminal() && io::stdout().is_terminal(), "TUI requires an interactive terminal");
+    let _guard = Restore;
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    term.hide_cursor()?;
+
+    let mut query = String::new();
+    let mut state = ListState::default();
+    let mut filtered: Vec<&String> = models.iter().collect();
+    if let Some(cur) = current {
+        if let Some(pos) = filtered.iter().position(|m| m.as_str() == cur) {
+            state.select(Some(pos));
+        } else if !filtered.is_empty() {
+            state.select(Some(0));
+        }
+    } else if !filtered.is_empty() {
+        state.select(Some(0));
+    }
+
+    loop {
+        let q_lower = query.to_ascii_lowercase();
+        filtered = models
+            .iter()
+            .filter(|m| q_lower.is_empty() || m.to_ascii_lowercase().contains(&q_lower))
+            .collect();
+        if filtered.is_empty() {
+            state.select(None);
+        } else {
+            let sel = state.selected().unwrap_or(0).min(filtered.len() - 1);
+            state.select(Some(sel));
+        }
+
+        term.draw(|f| {
+            let areas = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(2),
+            ])
+            .split(f.area());
+
+            let (title_search, title_list, footer) = match lang {
+                Lang::Ru => (
+                    format!(" Поиск модели ({} из {}) ", filtered.len(), models.len()),
+                    " Доступные модели (текущая отмечена *) ",
+                    "Введите текст для фильтра | ↑/↓ или PgUp/PgDn: выбор | Enter: выбрать | Esc: отмена",
+                ),
+                Lang::En => (
+                    format!(" Search Models ({} of {}) ", filtered.len(), models.len()),
+                    " Available Models (current marked *) ",
+                    "Type to filter | ↑/↓ or PgUp/PgDn: navigate | Enter: select | Esc: cancel",
+                ),
+            };
+
+            f.render_widget(
+                Paragraph::new(query.as_str()).block(Block::default().title(title_search).borders(Borders::ALL)),
+                areas[0],
+            );
+
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .map(|m| {
+                    let prefix = if current == Some(m.as_str()) { "* " } else { "  " };
+                    ListItem::new(format!("{prefix}{}", safe(m)))
+                })
+                .collect();
+
+            let list = List::new(items)
+                .block(Block::default().title(title_list).borders(Borders::ALL))
+                .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                .highlight_symbol("▸ ");
+            f.render_stateful_widget(list, areas[1], &mut state);
+
+            f.render_widget(
+                Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
+                areas[2],
+            );
+        })?;
+
+        if let Event::Key(k) = event::read()? {
+            if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            match k.code {
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                KeyCode::Enter => {
+                    return Ok(state.selected().and_then(|i| filtered.get(i)).map(|s| (*s).clone()));
+                }
+                KeyCode::Down if !filtered.is_empty() => {
+                    let i = state.selected().unwrap_or(0);
+                    state.select(Some((i + 1).min(filtered.len() - 1)));
+                }
+                KeyCode::Up if !filtered.is_empty() => {
+                    let i = state.selected().unwrap_or(0);
+                    state.select(Some(i.saturating_sub(1)));
+                }
+                KeyCode::PageDown if !filtered.is_empty() => {
+                    let i = state.selected().unwrap_or(0);
+                    state.select(Some((i + 12).min(filtered.len() - 1)));
+                }
+                KeyCode::PageUp if !filtered.is_empty() => {
+                    let i = state.selected().unwrap_or(0);
+                    state.select(Some(i.saturating_sub(12)));
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    if query.len() < 128 {
+                        query.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}

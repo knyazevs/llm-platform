@@ -20,6 +20,7 @@ pub const SCORE_CLIENT_PROXY:u8=10;
 pub const SCORE_IMPOSSIBLE_TRAVEL:u8=35;
 pub const SCORE_ASN_ROTATION:u8=20;
 pub const SCORE_SYNERGY_VPN:u8=15;
+pub const SCORE_RTT_MISMATCH:u8=30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -235,6 +236,16 @@ pub fn is_impossible_travel(prev_country: Option<&str>, prev_ts: Option<i64>, cu
     let hours = (now_ts - pt).max(1) as f64 / 3600.0;
     dist > 500.0 && (dist / hours) > 900.0
 }
+pub fn rtt_distance_anomaly(server_country: Option<&str>, client_country: Option<&str>, rtt_ms: Option<u64>) -> Option<bool> {
+    let (Some(sc), Some(cc), Some(rtt)) = (server_country, client_country, rtt_ms) else { return None; };
+    let (Some((lat1, lon1)), Some((lat2, lon2))) = (country_coords(sc), country_coords(cc)) else { return None; };
+    let dist = haversine_km(lat1, lon1, lat2, lon2);
+    if dist <= 3000.0 {
+        return Some(false);
+    }
+    let min_fiber_rtt_ms = dist / 100.0;
+    Some((rtt as f64) < min_fiber_rtt_ms * 0.6)
+}
 pub fn timezone_country(tz: &str) -> Option<&'static str> {
     match tz.trim() {
         "Europe/Moscow" | "Europe/Kaliningrad" | "Europe/Samara" | "Europe/Volgograd"
@@ -433,5 +444,8 @@ impl GeoDb {
         assert_eq!(timezone_country("Asia/Tokyo"), Some("JP"));
         assert!(is_impossible_travel(Some("RU"), Some(1000), Some("US"), 1600));
         assert!(!is_impossible_travel(Some("RU"), Some(1000), Some("DE"), 1000 + 86400));
+        assert_eq!(rtt_distance_anomaly(Some("DE"), Some("US"), Some(15)), Some(true));
+        assert_eq!(rtt_distance_anomaly(Some("DE"), Some("US"), Some(110)), Some(false));
+        assert_eq!(rtt_distance_anomaly(Some("DE"), Some("RU"), Some(40)), Some(false));
     }
 }
